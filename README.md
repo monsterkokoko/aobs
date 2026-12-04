@@ -47,7 +47,15 @@
 
 ## Установка
 
-Скачай `aobs.exe` из [Releases](../../releases) и запусти. Иконка появится в трее, по клику откроется меню.
+Одна команда в PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/monsterkokoko/aobs/main/install.ps1 | iex
+```
+
+Скачает последний релиз в `%LOCALAPPDATA%\Programs\aobs`, добавит в меню «Пуск» и запустит. Повторный запуск обновляет. Либо возьми `aobs.exe` из [Releases](../../releases) вручную.
+
+Иконка появится в трее, по клику откроется меню.
 
 Настройки хранятся в `%APPDATA%\aobs\config.json`.
 
