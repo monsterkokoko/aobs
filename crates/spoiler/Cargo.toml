@@ -1,0 +1,24 @@
+[package]
+name = "aobs-spoiler"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "GPU spoiler-cloud effect (Telegram-like particle mist) with animated reveal"
+
+[features]
+default = ["wgpu"]
+# The wgpu renderer (used by the demo). The tray app renders with D3D11 and
+# only needs the palette/spring/uniform packing, so it turns this off.
+wgpu = ["dep:wgpu", "dep:bytemuck"]
+
+[dependencies]
+wgpu = { version = "25", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[dev-dependencies]
+winit = "0.30"
+pollster = "0.4"
+
+[[example]]
+name = "demo"
+required-features = ["wgpu"]
