@@ -74,6 +74,8 @@ pub struct UiState {
     /// The cursor crosses monitors at the same real height (config
     /// `cursor_physical`).
     pub cursor_physical: bool,
+    /// The edge between monitors holds the cursor (config `cursor_edge`).
+    pub cursor_edge: bool,
     /// Starts with Windows.
     pub autostart: bool,
     /// Switches pinned to the tray popup, in order (config `tray_pins`).
@@ -117,6 +119,7 @@ pub enum UiAction {
     /// Veil hidden apps on this monitor (`MonitorRow::id`) or show them as is.
     SetMonitorVeil { id: String, on: bool },
     SetCursorPhysical(bool),
+    SetCursorEdge(bool),
     /// Start with Windows.
     SetAutostart(bool),
     /// The tray popup's pinned switches, in order (`pins::Pin::id`).

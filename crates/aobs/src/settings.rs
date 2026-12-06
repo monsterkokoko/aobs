@@ -88,6 +88,8 @@ enum Hit {
     MonVeil(u8),
     /// "Smooth cursor crossing" switch.
     Cursor,
+    /// "Hold at the edge" switch.
+    CursorEdge,
     /// "Start with Windows" switch.
     Autostart,
     /// "Align with rulers" row.
@@ -139,6 +141,7 @@ pub struct Settings {
     /// Per-monitor veil switches (same order as `UiState::monitors`).
     mon_on: Vec<Anim>,
     cursor_sw: Anim,
+    edge_sw: Anim,
     /// The "make it primary?" dialog: for which monitor (index), and 0..1.
     ask_primary: Option<usize>,
     ask: Anim,
@@ -246,6 +249,7 @@ impl Settings {
             sub: 1,
             mon_on: Vec::new(),
             cursor_sw: Anim::new(if state.cursor_physical { 1.0 } else { 0.0 }, 0.34, 0.8),
+            edge_sw: Anim::new(if state.cursor_edge { 1.0 } else { 0.0 }, 0.34, 0.8),
             ask_primary: None,
             ask: Anim::new(0.0, 0.26, 0.9),
             sub_scroll: Anim::new(0.0, 0.3, 1.0),
@@ -663,6 +667,10 @@ impl Settings {
                         r.actions.push(UiAction::SetCursorPhysical(!state.cursor_physical));
                         self.cursor_sw.set_bool(!state.cursor_physical);
                     }
+                    Some(Hit::CursorEdge) if state.monitors.len() >= 2 => {
+                        r.actions.push(UiAction::SetCursorEdge(!state.cursor_edge));
+                        self.edge_sw.set_bool(!state.cursor_edge);
+                    }
                     Some(Hit::AlignOpen) if state.monitors.len() >= 2 => {
                         r.actions.push(UiAction::StartAlign);
                     }
@@ -788,7 +796,7 @@ impl Settings {
             self.win.set_click_through(!inside);
             let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel))
                 || (self.ix.hover == Some(Hit::Audio) && state.cable == Some(true))
-                || (matches!(self.ix.hover, Some(Hit::Cursor | Hit::AlignOpen)) && state.monitors.len() >= 2)
+                || (matches!(self.ix.hover, Some(Hit::Cursor | Hit::CursorEdge | Hit::AlignOpen)) && state.monitors.len() >= 2)
                 || (self.ix.hover == Some(Hit::Remove) && !state.removing);
             self.win.set_hand_cursor(hand);
             if Instant::now() >= self.next_refresh {
@@ -830,6 +838,9 @@ impl Settings {
         }
         if !self.ix.is_pressed(Hit::Cursor) {
             self.cursor_sw.set_bool(state.cursor_physical);
+        }
+        if !self.ix.is_pressed(Hit::CursorEdge) {
+            self.edge_sw.set_bool(state.cursor_edge);
         }
         for (i, (a, m)) in self.mon_on.iter_mut().zip(&state.monitors).enumerate() {
             if !self.ix.is_pressed(Hit::MonVeil(i as u8)) {
@@ -907,6 +918,7 @@ impl Settings {
             moving |= a.step(dt);
         }
         moving |= self.cursor_sw.step(dt);
+        moving |= self.edge_sw.step(dt);
         moving |= self.ask.step(dt);
         moving |= self.sheet_t.step(dt);
         for a in self.pin_pos.values_mut() {
@@ -1084,6 +1096,7 @@ impl Settings {
         let sub_page = self.sub;
         let mon_on: Vec<f32> = self.mon_on.iter().map(|a| a.v).collect();
         let cursor_sw = self.cursor_sw.v;
+        let edge_sw = self.edge_sw.v;
         let ask = self.ask.v.clamp(0.0, 1.0);
         let ask_live = self.ask.to > 0.5;
         let ask_name = self.ask_primary.and_then(|i| state.monitors.get(i)).map(|m| m.name.clone()).unwrap_or_default();
@@ -1129,6 +1142,7 @@ impl Settings {
         vals.insert(Pin::Autostart, self.autostart.v);
         vals.insert(Pin::Audio, self.audio.v);
         vals.insert(Pin::Cursor, self.cursor_sw.v);
+        vals.insert(Pin::Edge, self.edge_sw.v);
         for p in draft.iter().copied() {
             match p {
                 Pin::App(sym) => {
@@ -1491,7 +1505,7 @@ impl Settings {
                 if sub_live {
                     ix.hit(vp, Hit::Card);
                 }
-                let end = monitors_page(cv, ix, state, &mon_on, cursor_sw, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
+                let end = monitors_page(cv, ix, state, &mon_on, cursor_sw, edge_sw, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
                 sub_content_h = end + sub_scroll - vp.y + 24.0;
                 cv.pop_transform();
             }
@@ -2051,6 +2065,7 @@ fn monitors_page(
     state: &UiState,
     on: &[f32],
     cursor_sw: f32,
+    edge_sw: f32,
     x: f32,
     y0: f32,
     w: f32,
@@ -2172,7 +2187,7 @@ fn monitors_page(
     let many = mons.len() >= 2;
     section(cv, "ПЕРЕХОД КУРСОРА", x, y, w, None);
     y += 26.0;
-    let grp = R::new(x, y, w, ROW * 2.0);
+    let grp = R::new(x, y, w, ROW * 3.0);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     cv.push_layer(if many { 1.0 } else { 0.45 }, None);
     let row_hover = |cv: &Canvas, ix: &Interact<Hit>, r: R, h: Hit| {
@@ -2192,12 +2207,21 @@ fn monitors_page(
     let csub = if many { "На ту же высоту, что и в жизни" } else { "Нужно два монитора и больше" };
     cv.text(csub, R::new(tx, cr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     draw_switch(cv, cr.right() - SWITCH_W - 16.0, cr.cy(), cursor_sw, ix.press_v(Hit::Cursor).max(0.0), false);
-    let ar = R::new(x, y + ROW, w, ROW);
+    let er = R::new(x, y + ROW, w, ROW);
+    row_sep(cv, er);
+    row_hover(cv, ix, er, Hit::CursorEdge);
+    widgets::glyph_edge(cv, row_well(cv, er, tint::EDGE));
+    let tx = er.x + TEXT_X;
+    let tw = er.right() - SWITCH_W - PIN_ROOM - tx;
+    cv.text("Упор между экранами", R::new(tx, er.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    cv.text("Чтобы перейти, надави сильнее", R::new(tx, er.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+    draw_switch(cv, er.right() - SWITCH_W - 16.0, er.cy(), edge_sw, ix.press_v(Hit::CursorEdge).max(0.0), false);
+    let ar = R::new(x, y + ROW * 2.0, w, ROW);
     row_sep(cv, ar);
     row_hover(cv, ix, ar, Hit::AlignOpen);
     widgets::glyph_ruler(cv, row_well(cv, ar, tint::RULER));
     let tx = ar.x + TEXT_X;
-    let tw = ar.right() - 40.0 - tx;
+    let tw = ar.right() - SWITCH_W - PIN_ROOM - tx;
     cv.text("Выровнять по линейкам", R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
     let unknown = mons.iter().any(|m| !m.mm_known);
     let asub = if unknown { "Линейки на всех экранах · размер одного примерный" } else { "Линейки в миллиметрах на всех экранах" };
@@ -2206,10 +2230,13 @@ fn monitors_page(
     cv.pop_layer();
     if live {
         ix.hit(cr.intersect(&vp), Hit::Cursor);
+        ix.hit(er.intersect(&vp), Hit::CursorEdge);
         ix.hit(ar.intersect(&vp), Hit::AlignOpen);
     }
     // Pinnable even with one monitor (it's dimmed in the tray until then).
     pin_btn(cv, ix, cr, Hit::Cursor, Pin::Cursor, state, vp, live);
+    pin_btn(cv, ix, er, Hit::CursorEdge, Pin::Edge, state, vp, live);
+    pin_btn(cv, ix, ar, Hit::AlignOpen, Pin::Align, state, vp, live);
     y += grp.h + 10.0;
     let foot = "Курсор переходит между экранами разного размера на ту же высоту. Линейками один раз покажи, как стоят мониторы.";
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);

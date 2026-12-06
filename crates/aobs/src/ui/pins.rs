@@ -58,6 +58,10 @@ pub enum Pin {
     Autostart,
     Audio,
     Cursor,
+    /// Hold the cursor at the edge between monitors.
+    Edge,
+    /// Open the ruler alignment (a button, not a switch).
+    Align,
     /// Hide this app (lower-case exe).
     App(Sym),
     /// Veil on this monitor (`MonitorRow::id`).
@@ -66,7 +70,12 @@ pub enum Pin {
 
 impl Pin {
     /// The switches that always exist.
-    pub const STATIC: [Pin; 5] = [Pin::AltTab, Pin::Perf, Pin::Audio, Pin::Cursor, Pin::Autostart];
+    pub const STATIC: [Pin; 7] = [Pin::AltTab, Pin::Perf, Pin::Audio, Pin::Cursor, Pin::Edge, Pin::Align, Pin::Autostart];
+
+    /// Opens something instead of switching (no switch, a chevron).
+    pub fn is_button(self) -> bool {
+        self == Pin::Align
+    }
 
     pub fn app(exe: &str) -> Pin {
         Pin::App(Sym::new(&exe.to_lowercase()))
@@ -84,6 +93,8 @@ impl Pin {
             Pin::Autostart => "autostart".into(),
             Pin::Audio => "teams_audio".into(),
             Pin::Cursor => "cursor".into(),
+            Pin::Edge => "cursor_edge".into(),
+            Pin::Align => "align".into(),
             Pin::App(s) => format!("app:{}", s.get()),
             Pin::Mon(s) => format!("monitor:{}", s.get()),
         }
@@ -112,6 +123,8 @@ impl Pin {
             Pin::Autostart => "Запуск с Windows".into(),
             Pin::Audio => "Звук из всех источников".into(),
             Pin::Cursor => "Ровный переход курсора".into(),
+            Pin::Edge => "Упор между экранами".into(),
+            Pin::Align => "Выровнять по линейкам".into(),
             Pin::App(s) => {
                 let exe = s.get();
                 if let Some(n) = NAMES.with(|m| m.borrow().get(&exe).cloned()) {
@@ -182,6 +195,8 @@ impl Pin {
                     Pin::Perf => tint::PERF,
                     Pin::Autostart => tint::STARTUP,
                     Pin::Audio => tint::SOUND,
+                    Pin::Edge => tint::EDGE,
+                    Pin::Align => tint::RULER,
                     _ => tint::CURSOR,
                 };
                 widgets::icon_well(cv, r.x, r.cy(), c);
@@ -190,6 +205,8 @@ impl Pin {
                     Pin::Perf => widgets::glyph_bolt(cv, r),
                     Pin::Autostart => widgets::glyph_launch(cv, r),
                     Pin::Audio => widgets::glyph_speaker(cv, r),
+                    Pin::Edge => widgets::glyph_edge(cv, r),
+                    Pin::Align => widgets::glyph_ruler(cv, r),
                     _ => widgets::glyph_cursor(cv, r),
                 }
             }
@@ -203,6 +220,8 @@ impl Pin {
             Pin::Autostart => state.autostart,
             Pin::Audio => state.teams_audio,
             Pin::Cursor => state.cursor_physical,
+            Pin::Edge => state.cursor_edge,
+            Pin::Align => false,
             Pin::App(s) => state.targets.contains(&s.get()),
             Pin::Mon(_) => self.monitor(state).is_none_or(|(_, m)| m.veiled),
         }
@@ -212,7 +231,7 @@ impl Pin {
     pub fn available(self, state: &UiState) -> bool {
         match self {
             Pin::Audio => state.cable == Some(true),
-            Pin::Cursor => state.monitors.len() >= 2,
+            Pin::Cursor | Pin::Edge | Pin::Align => state.monitors.len() >= 2,
             Pin::Mon(_) => self.monitor(state).is_some(),
             _ => true,
         }
@@ -222,7 +241,7 @@ impl Pin {
     pub fn why_not(self) -> &'static str {
         match self {
             Pin::Audio => "Нужен драйвер VB-CABLE",
-            Pin::Cursor => "Нужно два монитора и больше",
+            Pin::Cursor | Pin::Edge | Pin::Align => "Нужно два монитора и больше",
             Pin::Mon(_) => "Не подключён",
             _ => "",
         }
@@ -235,6 +254,8 @@ impl Pin {
             Pin::Autostart => UiAction::SetAutostart(on),
             Pin::Audio => UiAction::SetTeamsAudio(on),
             Pin::Cursor => UiAction::SetCursorPhysical(on),
+            Pin::Edge => UiAction::SetCursorEdge(on),
+            Pin::Align => UiAction::StartAlign,
             Pin::App(s) => {
                 let exe = s.get();
                 UiAction::SetTarget { path: state.paths.get(&exe).cloned(), exe, on }
@@ -265,7 +286,8 @@ pub fn save_action(pins: &[Pin]) -> UiAction {
 pub const POP_W: f32 = 340.0;
 pub const POP_ROW: f32 = 47.0;
 
-/// One switch row of the popup group. `on`, `press` 0..1.
+/// One switch row of the popup group (a button row: a chevron instead of
+/// the switch). `on`, `press` 0..1.
 pub fn tray_row(cv: &Canvas, row: R, pin: Pin, on: f32, press: f32, state: &UiState) {
     let avail = pin.available(state);
     if !avail {
@@ -276,7 +298,11 @@ pub fn tray_row(cv: &Canvas, row: R, pin: Pin, on: f32, press: f32, state: &UiSt
     let lx = icon.right() + 12.0;
     let tw = row.right() - gfx::SWITCH_W - 24.0 - lx;
     cv.text(&pin.label(state), R::new(lx, row.y, tw, row.h), 14.5, Weight::Regular, theme::TEXT, Align::Left);
-    draw_switch(cv, row.right() - gfx::SWITCH_W - 12.0, row.cy(), on, press, false);
+    if pin.is_button() {
+        gfx::draw_chevron(cv, row.right() - 22.0, row.cy(), theme::TEXT3);
+    } else {
+        draw_switch(cv, row.right() - gfx::SWITCH_W - 12.0, row.cy(), on, press, false);
+    }
     if !avail {
         cv.pop_layer();
     }

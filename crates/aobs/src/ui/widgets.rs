@@ -50,6 +50,7 @@ pub mod tint {
     pub const SOUND: Color = rgba(0.16, 0.64, 0.80, 0.92);
     pub const HEADPHONES: Color = rgba(0.85, 0.35, 0.55, 0.9);
     pub const CURSOR: Color = rgba(0.05, 0.60, 0.95, 0.9);
+    pub const EDGE: Color = rgba(0.90, 0.30, 0.40, 0.92);
     pub const RULER: Color = rgba(0.96, 0.45, 0.18, 0.92);
     pub const STARTUP: Color = rgba(0.45, 0.72, 0.15, 0.92);
     pub const WINDOWS: Color = rgba(0.0, 0.47, 0.84, 0.92);
@@ -147,6 +148,20 @@ pub fn glyph_cursor(cv: &Canvas, r: R) {
         cv.stroke_path(&ptr, tint::CURSOR, 2.0);
         cv.fill_path(&ptr, theme::WHITE);
     }
+}
+
+/// Hold at the edge: a pointer pressed against a wall.
+pub fn glyph_edge(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.fill_rrect(R::new(x + 4.0, y - 8.5, 2.6, 17.0), 1.3, theme::WHITE);
+    // Pointer tip touching the wall, aimed right.
+    let (tx, ty) = (x + 2.6, y);
+    poly(cv, &[(tx, ty), (tx - 8.6, ty - 5.4), (tx - 6.6, ty), (tx - 8.6, ty + 5.4)]);
+    // Push lines behind it.
+    cv.push_layer(0.55, None);
+    cv.line(x - 10.0, y - 3.0, x - 7.4, y - 3.0, theme::WHITE, 1.4);
+    cv.line(x - 10.0, y + 3.0, x - 7.4, y + 3.0, theme::WHITE, 1.4);
+    cv.pop_layer();
 }
 
 /// A ruler with marks.

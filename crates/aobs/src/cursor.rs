@@ -10,16 +10,25 @@
 //! there — at the same real height. Nothing there (above a shorter monitor):
 //! it stays at the edge.
 //!
+//! The edge between monitors can also hold the cursor back (`set_mode`),
+//! so it doesn't slip onto the next screen when aiming for a scrollbar or a
+//! close button. Like Unity's pressure barriers: the push past the edge adds
+//! up (in mm, like LittleBigMouse's border resistance) and fades, so a slow
+//! drift never crosses; a fast move goes straight through; right after a
+//! crossing the seam is free for a moment, to go back without a fight.
+//!
 //! The hook has its own thread (like `llhooks`): every mouse move in the
 //! system waits for it, so it only reads a snapshot of the layout and never
 //! blocks on the UI thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
@@ -35,6 +44,20 @@ use crate::monitors::Placed;
 static LAYOUT: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
 /// Ruler alignment is open: Windows' own crossing meanwhile.
 static PAUSED: AtomicBool = AtomicBool::new(false);
+/// Cross at the real height (else where Windows joins the pixels).
+static PHYSICAL: AtomicBool = AtomicBool::new(false);
+/// How far to push past the edge to cross, mm (f32 bits); 0 = no hold.
+static EDGE_MM: AtomicU32 = AtomicU32::new(0);
+/// Moving this fast towards the edge crosses at once, mm/s on the screen
+/// (f32 bits); 0 = never.
+static EDGE_FAST: AtomicU32 = AtomicU32::new(0);
+/// The push fades with this time constant: a slow drift into the edge never
+/// adds up, a deliberate shove does.
+const EDGE_FADE_MS: f32 = 150.0;
+/// The speed is averaged over about this long.
+const SPEED_MS: f32 = 40.0;
+/// After a crossing the seam doesn't hold for this long.
+const GRACE_MS: u32 = 400;
 
 /// The monitors as they really stand (from the UI thread, when they change).
 pub fn set_layout(layout: Vec<Placed>) {
@@ -43,6 +66,14 @@ pub fn set_layout(layout: Vec<Placed>) {
 
 pub fn set_paused(on: bool) {
     PAUSED.store(on, Ordering::Relaxed);
+}
+
+/// Which parts of the hook work: the real-height crossing, the edge hold
+/// (push needed, mm; 0 = off) and the speed that skips it (mm/s; 0 = never).
+pub fn set_mode(physical: bool, edge_mm: f32, fast_mm_s: f32) {
+    PHYSICAL.store(physical, Ordering::Relaxed);
+    EDGE_MM.store(edge_mm.max(0.0).to_bits(), Ordering::Relaxed);
+    EDGE_FAST.store(fast_mm_s.max(0.0).to_bits(), Ordering::Relaxed);
 }
 
 fn inside(r: crate::win::Rect, x: i32, y: i32) -> bool {
@@ -62,18 +93,9 @@ fn clipped() -> bool {
     }
 }
 
-/// Where the cursor should go instead of `pt`, if anywhere.
-fn remap(pt: POINT) -> Option<(i32, i32)> {
-    let layout = LAYOUT.try_lock().ok()?;
-    if layout.len() < 2 {
-        return None;
-    }
-    let mut cur = POINT::default();
-    unsafe { GetCursorPos(&mut cur).ok()? };
-    let from = *layout.iter().find(|p| inside(p.px, cur.x, cur.y))?;
-    if inside(from.px, pt.x, pt.y) || clipped() {
-        return None;
-    }
+/// Where the cursor should go instead of `pt`, which is off `from`: the
+/// monitor really there, or the edge of `from` if nothing is.
+fn remap(layout: &[Placed], from: Placed, pt: POINT) -> (i32, i32) {
     let (mx, my) = from.to_mm(pt.x as f32, pt.y as f32);
     let r = from.px;
     let f = from.mm;
@@ -114,26 +136,135 @@ fn remap(pt: POINT) -> Option<(i32, i32)> {
             }
         })
     });
-    let clamp = |p: &Placed, x: f32, y: f32| {
-        (
-            (x.round() as i32).clamp(p.px.x, p.px.x + p.px.w - 1),
-            (y.round() as i32).clamp(p.px.y, p.px.y + p.px.h - 1),
-        )
-    };
-    Some(match dest {
+    match dest {
         Some((d, x, y)) => {
             let (px, py) = d.to_px(x, y);
             clamp(&d, px, py)
         }
         // Nothing is really there: stay at the edge.
         None => clamp(&from, pt.x as f32, pt.y as f32),
-    })
+    }
+}
+
+fn clamp(p: &Placed, x: f32, y: f32) -> (i32, i32) {
+    (
+        (x.round() as i32).clamp(p.px.x, p.px.x + p.px.w - 1),
+        (y.round() as i32).clamp(p.px.y, p.px.y + p.px.h - 1),
+    )
+}
+
+/// The cursor's recent motion and the push against an edge (hook thread
+/// only).
+#[derive(Clone, Copy, Default)]
+struct Motion {
+    /// Movement in mm, fading over `SPEED_MS`: speed = v / SPEED_MS.
+    vx: f32,
+    vy: f32,
+    vt: u32,
+    /// Which edges the push is past: 1 left, 2 right, 4 top, 8 bottom.
+    side: u8,
+    /// The push, mm, fading over `EDGE_FADE_MS`.
+    acc: f32,
+    t: u32,
+    /// When the cursor last crossed (`passed` says it ever did).
+    passed_t: u32,
+    passed: bool,
+}
+
+thread_local! {
+    static MOTION: Cell<Motion> = Cell::new(Motion::default());
+}
+
+/// mm per px on a monitor, across and down.
+fn mm_per_px(p: &Placed) -> (f32, f32) {
+    (p.mm[2] / p.px.w.max(1) as f32, p.mm[3] / p.px.h.max(1) as f32)
+}
+
+/// Every move: keep the speed current.
+fn track(on: &Placed, cur: POINT, pt: POINT, time: u32) {
+    let mut m = MOTION.get();
+    let k = (-(time.wrapping_sub(m.vt) as f32) / SPEED_MS).exp();
+    let (kx, ky) = mm_per_px(on);
+    m.vx = m.vx * k + (pt.x - cur.x) as f32 * kx;
+    m.vy = m.vy * k + (pt.y - cur.y) as f32 * ky;
+    m.vt = time;
+    MOTION.set(m);
+}
+
+/// The cursor is about to cross out of `from` to `pt`: hold it at the edge
+/// unless it was pushed far enough, moves fast or just crossed.
+fn hold(from: &Placed, pt: POINT, time: u32) -> bool {
+    let need = f32::from_bits(EDGE_MM.load(Ordering::Relaxed));
+    // Dragging a window or a selection to the other screen: let it go.
+    if need <= 0.0 || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        return false;
+    }
+    let r = from.px;
+    let mut m = MOTION.get();
+    if m.passed && time.wrapping_sub(m.passed_t) < GRACE_MS {
+        return false;
+    }
+    let side = (pt.x < r.x) as u8 | ((pt.x >= r.x + r.w) as u8) << 1 | ((pt.y < r.y) as u8) << 2 | ((pt.y >= r.y + r.h) as u8) << 3;
+    // Speed towards the edge(s) it's crossing, mm/s.
+    let toward = [(1, -m.vx), (2, m.vx), (4, -m.vy), (8, m.vy)]
+        .iter()
+        .filter(|(b, _)| side & b != 0)
+        .map(|&(_, v)| v)
+        .fold(0.0_f32, f32::max);
+    let speed = toward * 1000.0 / SPEED_MS;
+    let fast = f32::from_bits(EDGE_FAST.load(Ordering::Relaxed));
+    let (kx, ky) = mm_per_px(from);
+    let dx = (r.x - pt.x).max(pt.x - (r.x + r.w - 1)).max(0) as f32 * kx;
+    let dy = (r.y - pt.y).max(pt.y - (r.y + r.h - 1)).max(0) as f32 * ky;
+    let dt = time.wrapping_sub(m.t) as f32;
+    m.acc = if m.side == side { m.acc * (-dt / EDGE_FADE_MS).exp() } else { 0.0 };
+    m.acc += dx + dy;
+    m.side = side;
+    m.t = time;
+    let through = m.acc >= need || (fast > 0.0 && speed >= fast);
+    if through {
+        m.acc = 0.0;
+        m.passed = true;
+        m.passed_t = time;
+    }
+    MOTION.set(m);
+    !through
+}
+
+/// Where the cursor should go instead of the move to `m.pt`, if anywhere.
+fn steer(m: &MSLLHOOKSTRUCT) -> Option<(i32, i32)> {
+    let layout = LAYOUT.try_lock().ok()?;
+    if layout.len() < 2 {
+        return None;
+    }
+    let mut cur = POINT::default();
+    unsafe { GetCursorPos(&mut cur).ok()? };
+    let from = *layout.iter().find(|p| inside(p.px, cur.x, cur.y))?;
+    let pt = m.pt;
+    track(&from, cur, pt, m.time);
+    if inside(from.px, pt.x, pt.y) || clipped() {
+        return None;
+    }
+    let to = if PHYSICAL.load(Ordering::Relaxed) {
+        Some(remap(&layout, from, pt))
+    } else {
+        None
+    };
+    // Would it land on another monitor (Windows joins them where pixels meet)?
+    let crossing = match to {
+        Some((x, y)) => !inside(from.px, x, y),
+        None => layout.iter().any(|p| p.px != from.px && inside(p.px, pt.x, pt.y)),
+    };
+    if crossing && hold(&from, pt, m.time) {
+        return Some(clamp(&from, pt.x as f32, pt.y as f32));
+    }
+    to
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wparam.0 as u32 == WM_MOUSEMOVE && !PAUSED.load(Ordering::Relaxed) {
         let m = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        if let Some((x, y)) = remap(m.pt) {
+        if let Some((x, y)) = steer(m) {
             if (x, y) != (m.pt.x, m.pt.y) {
                 let _ = SetCursorPos(x, y);
                 return LRESULT(1);

@@ -448,7 +448,9 @@ impl App {
             cursor::set_layout(placed.clone());
             self.placed = placed;
         }
-        let want = self.cfg.cursor_physical && self.displays.len() >= 2;
+        let edge = if self.cfg.cursor_edge { self.cfg.cursor_edge_mm.max(0.5) } else { 0.0 };
+        cursor::set_mode(self.cfg.cursor_physical, edge, self.cfg.cursor_edge_fast);
+        let want = (self.cfg.cursor_physical || edge > 0.0) && self.displays.len() >= 2;
         if want != self.cursor_hook.is_some() {
             self.cursor_hook = want.then(cursor::CursorHook::start);
         }
@@ -510,6 +512,7 @@ impl App {
                     .collect()
             },
             cursor_physical: self.cfg.cursor_physical,
+            cursor_edge: self.cfg.cursor_edge,
             autostart: self.autostart,
             pins: ui::pins::parse(&self.cfg.tray_pins),
         }
@@ -626,6 +629,11 @@ impl App {
                 }
                 ui::UiAction::SetCursorPhysical(on) => {
                     self.cfg.cursor_physical = on;
+                    self.save_config();
+                    self.apply_cursor();
+                }
+                ui::UiAction::SetCursorEdge(on) => {
+                    self.cfg.cursor_edge = on;
                     self.save_config();
                     self.apply_cursor();
                 }
@@ -1478,7 +1486,7 @@ fn render_settings(dir: std::path::PathBuf) {
             s.debug_snapshot(&g, &after, path.clone());
             println!("{}", path.display());
         }
-        let state = ui::UiState { pins: vec![Pin::AltTab, Pin::app("telegram.exe"), Pin::mon("b"), Pin::Audio], cable: Some(false), ..state.clone() };
+        let state = ui::UiState { pins: vec![Pin::AltTab, Pin::app("telegram.exe"), Pin::mon("b"), Pin::Audio, Pin::Edge, Pin::Align], cable: Some(false), ..state.clone() };
         if let Some(mut p) = popup::Popup::open(&g, win::Rect { x: 1700, y: 1060, w: 24, h: 24 }, &state) {
             for _ in 0..60 {
                 p.tick(&g, 1.0 / 60.0, &state);
@@ -1589,7 +1597,7 @@ fn render_settings(dir: std::path::PathBuf) {
         ("7e-monitors-scrolled", &real, true),
         ("7f-ask-primary", &two, true),
     ] {
-        let state = ui::UiState { monitors: mons.clone(), ..st(true, A::Idle, Some(true)) };
+        let state = ui::UiState { monitors: mons.clone(), cursor_edge: name.ends_with("scrolled"), pins: if name == "7b-monitors" { vec![ui::pins::Pin::Edge, ui::pins::Pin::Align] } else { Vec::new() }, ..st(true, A::Idle, Some(true)) };
         let Some(mut s) = settings::Settings::open(&g, &state) else { continue };
         if page {
             s.debug_monitors();

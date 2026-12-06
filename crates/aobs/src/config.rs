@@ -50,6 +50,13 @@ pub struct Config {
     pub free_monitors: Vec<String>,
     /// The cursor crosses monitors at the same real height (`cursor`).
     pub cursor_physical: bool,
+    /// The edge between monitors holds the cursor: it crosses only when
+    /// pushed past it (`cursor`).
+    pub cursor_edge: bool,
+    /// How far to push past the edge to cross, mm.
+    pub cursor_edge_mm: f32,
+    /// Moving this fast crosses without a stop, mm/s on the screen; 0 = never.
+    pub cursor_edge_fast: f32,
     /// Where each monitor really stands, from the ruler alignment: id →
     /// [x, y] mm. Missing ones are worked out from Windows' arrangement.
     pub monitor_layout: std::collections::BTreeMap<String, [f32; 2]>,
@@ -85,6 +92,9 @@ impl Default for Config {
             performance: false,
             free_monitors: Vec::new(),
             cursor_physical: false,
+            cursor_edge: false,
+            cursor_edge_mm: 15.0,
+            cursor_edge_fast: 900.0,
             monitor_layout: Default::default(),
             tray_pins: v(&["alttab"]),
         }

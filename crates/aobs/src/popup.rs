@@ -172,6 +172,10 @@ impl Popup {
                         r.open_settings = true;
                         self.close();
                     }
+                    Some(Hit::Pin(p)) if p.available(state) && p.is_button() => {
+                        r.actions.push(p.action(true, state));
+                        self.close();
+                    }
                     Some(Hit::Pin(p)) if p.available(state) => {
                         let on = !p.value(state);
                         r.actions.push(p.action(on, state));
