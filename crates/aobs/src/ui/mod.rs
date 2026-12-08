@@ -10,6 +10,7 @@
 //! user asked for. The UI never touches config or cloaks itself.
 
 pub mod anim;
+pub mod devart;
 pub mod gfx;
 pub mod interact;
 pub mod pins;
@@ -24,6 +25,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::align::Align;
+use crate::island::Island;
 use crate::notch::Notch;
 use crate::popup::Popup;
 use crate::settings::Settings;
@@ -80,6 +82,20 @@ pub struct UiState {
     pub autostart: bool,
     /// Switches pinned to the tray popup, in order (config `tray_pins`).
     pub pins: Vec<pins::Pin>,
+    /// Keyboards, mice, headsets plugged in now.
+    pub devices: Vec<crate::devices::Device>,
+    /// Profiles and how they show (config `devices`).
+    pub dev_cfg: crate::config::DevicesCfg,
+    /// The profile in effect (an app's, or `dev_cfg.active`).
+    pub profile_now: usize,
+    /// The microphone page: settings, what the effect is doing, and
+    /// whether "hear yourself" is on.
+    pub mic: crate::config::MicCfg,
+    pub mic_view: crate::micfx::View,
+    pub listening: bool,
+    /// The taskbar's look (config `taskbar`) and what it's doing.
+    pub taskbar: crate::config::TaskbarCfg,
+    pub tb_view: crate::taskbar::View,
 }
 
 /// One monitor on the "Несколько мониторов" page.
@@ -133,6 +149,33 @@ pub enum UiAction {
     EndAlign(Option<Vec<(String, [f32; 2])>>),
     /// Make this monitor (`MonitorRow::id`) the primary one.
     SetPrimary(String),
+    /// Profiles, their settings and the chosen one (the whole new value).
+    SetDevices(crate::config::DevicesCfg),
+    /// Switch to the next profile (tray).
+    NextProfile,
+    /// Save the current profile to a file / add one from a file.
+    ExportProfile,
+    ImportProfile,
+    /// Show the profile once the way `indicate` says ("screen", "blink",
+    /// "wave"): a preview while picking it.
+    PreviewIndicate(String),
+    /// Microphone settings (the whole new value); `save`: write the config
+    /// (off while a slider is being dragged).
+    SetMic { cfg: crate::config::MicCfg, save: bool },
+    /// Put the effect into this mic (UAC) / take it out of the current one.
+    MicInstall(String),
+    MicRemove,
+    /// Let the effect process again after it fell back.
+    MicRetry,
+    /// "Послушать себя".
+    MicListen(bool),
+    /// The taskbar's look (the whole new value); `save`: write the config
+    /// (off while a slider is being dragged).
+    SetTaskbar { cfg: crate::config::TaskbarCfg, save: bool },
+    /// Show this look (situation, app rule) while it's being edited.
+    TaskbarPreview(Option<(usize, Option<usize>)>),
+    /// Close TranslucentTB and take it out of autostart.
+    TaskbarCloseTtb,
     /// Show / hide this one window on the stream (eye in the notch).
     Reveal { target: Hwnd, on: bool },
     Quit,
@@ -170,6 +213,14 @@ pub struct Ui {
     /// Ruler alignment over every monitor.
     align: Option<Align>,
     notches: HashMap<Hwnd, Notch>,
+    /// The profile switch shown at the top of the screen.
+    island: Option<Island>,
+    /// A switch to show once the GPU device is ready.
+    island_wanted: bool,
+    /// A low battery to show once the GPU device is ready.
+    battery_wanted: Option<crate::island::LowBattery>,
+    /// A word about the microphone waiting for the GPU.
+    mic_wanted: Option<&'static str>,
     popup_closed_at: Option<Instant>,
     gfx: Option<gfx::Gfx>,
     /// Device being created on a worker thread (see `prewarm`).
@@ -192,6 +243,10 @@ impl Ui {
             settings: None,
             align: None,
             notches: HashMap::new(),
+            island: None,
+            island_wanted: false,
+            battery_wanted: None,
+            mic_wanted: None,
             popup_closed_at: None,
             gfx: None,
             warming: None,
@@ -274,6 +329,11 @@ impl Ui {
         self.animating = true;
     }
 
+    /// The settings window, to own a dialog (none: the dialog stands alone).
+    pub fn settings_hwnd(&self) -> windows::Win32::Foundation::HWND {
+        self.settings.as_ref().map_or(windows::Win32::Foundation::HWND::default(), |s| crate::win::h(s.hwnd()))
+    }
+
     pub fn open_settings(&mut self, state: &UiState) {
         if let Some(s) = self.settings.as_mut() {
             s.focus();
@@ -307,6 +367,56 @@ impl Ui {
         a.debug_snapshot(g, state, dir)
     }
 
+    /// The profile just switched: drop the island from the top of the
+    /// screen (or update the one already out).
+    pub fn show_profile(&mut self, state: &UiState) {
+        if self.gfx.is_none() {
+            // Build the device off this thread (it also runs the mouse hook).
+            self.prewarm();
+            self.island_wanted = true;
+            return;
+        }
+        let g = self.gfx.as_ref().unwrap();
+        match self.island.as_mut() {
+            Some(i) => i.show(g, state),
+            None => self.island = Island::new(g, state),
+        }
+        self.last = Instant::now();
+        self.animating = true;
+    }
+
+    /// A device's battery ran low: the island tells it.
+    pub fn show_battery(&mut self, b: crate::island::LowBattery) {
+        if self.gfx.is_none() {
+            self.prewarm();
+            self.battery_wanted = Some(b);
+            return;
+        }
+        let g = self.gfx.as_ref().unwrap();
+        match self.island.as_mut() {
+            Some(i) => i.show_battery(g, b),
+            None => self.island = Island::new_battery(g, b),
+        }
+        self.last = Instant::now();
+        self.animating = true;
+    }
+
+    /// The microphone's effect fell back: the island tells it.
+    pub fn show_mic(&mut self, text: &'static str) {
+        if self.gfx.is_none() {
+            self.prewarm();
+            self.mic_wanted = Some(text);
+            return;
+        }
+        let g = self.gfx.as_ref().unwrap();
+        match self.island.as_mut() {
+            Some(i) => i.show_mic(g, text),
+            None => self.island = Island::new_mic(g, text),
+        }
+        self.last = Instant::now();
+        self.animating = true;
+    }
+
     /// Process input, animate, paint. Call once per loop iteration.
     pub fn tick(&mut self, state: &UiState, notches: &[NotchInfo]) -> Vec<UiAction> {
         let now = Instant::now();
@@ -330,8 +440,28 @@ impl Ui {
             }
         }
 
+        if self.island_wanted && self.gfx.is_some() {
+            self.island_wanted = false;
+            self.show_profile(state);
+        }
+        if self.gfx.is_some() {
+            if let Some(b) = self.battery_wanted.take() {
+                self.show_battery(b);
+            }
+            if let Some(m) = self.mic_wanted.take() {
+                self.show_mic(m);
+            }
+        }
         let Some(g) = self.gfx.as_ref() else { return out };
         let mut animating = false;
+
+        if let Some(i) = self.island.as_mut() {
+            let r = i.tick(g, dt);
+            animating |= r.animating;
+            if r.done {
+                self.island = None;
+            }
+        }
 
         if let Some(p) = self.popup.as_mut() {
             let r = p.tick(g, dt, state);
@@ -375,11 +505,12 @@ impl Ui {
             self.settings = None;
             self.align = None;
             self.notches.clear();
+            self.island = None;
         }
         self.animating = animating;
 
         // Nothing on screen for a while: hand the GPU memory back.
-        if self.popup.is_none() && self.settings.is_none() && self.align.is_none() && self.notches.is_empty() {
+        if self.popup.is_none() && self.settings.is_none() && self.align.is_none() && self.notches.is_empty() && self.island.is_none() {
             let since = *self.idle_since.get_or_insert(now);
             if now - since >= KEEP_WARM {
                 self.gfx = None;
@@ -395,6 +526,10 @@ impl Ui {
     pub fn next_frame(&self) -> Option<Instant> {
         if self.animating {
             return Some(self.last + FRAME);
+        }
+        // The island folds up at a set time.
+        if let Some(t) = self.island.as_ref().and_then(|i| i.wake_at()) {
+            return Some(t.max(self.last + FRAME));
         }
         // Hover polling (notches, click-through margins).
         if self.popup.is_some() || self.settings.is_some() || !self.notches.is_empty() {
@@ -424,6 +559,7 @@ impl Ui {
     pub fn hwnds(&self) -> Vec<Hwnd> {
         let mut v: Vec<Hwnd> = self.notches.values().map(|n| n.hwnd()).collect();
         v.extend(self.popup.as_ref().map(|p| p.hwnd()));
+        v.extend(self.island.as_ref().map(|i| i.hwnd()));
         v.extend(self.settings.as_ref().map(|s| s.hwnd()));
         if let Some(a) = &self.align {
             v.extend(a.hwnds());

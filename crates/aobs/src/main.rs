@@ -12,23 +12,32 @@
 //!   --always               don't wait for a call/stream
 //!   AOBS_SHOW_MIRROR=1     don't exclude the mirror from capture (alignment check)
 //!   --bench-veil <dir> [old.hlsl]  time a 1080p veil frame on the GPU, save PNGs
+//!   --list-devices         print the keyboards / mice found (see `devices`)
+//!   --render-devart <dir>  the device drawings alone, big, as PNGs
 
+mod actions;
 mod activity;
 mod align;
 mod alttab;
 mod audio;
 mod bench;
 mod apps;
+mod applog;
 mod autostart;
 mod clickguard;
 mod cloak;
 mod config;
 mod cursor;
+mod devices;
 mod gpu;
+mod headset;
 mod hooks;
 mod icon;
 mod llhooks;
+mod mediakeys;
+mod micfx;
 mod monitors;
+mod island;
 mod notch;
 mod overlay;
 mod popup;
@@ -36,6 +45,7 @@ mod previews;
 mod settings;
 mod shape;
 mod shots;
+mod taskbar;
 mod ui;
 mod win;
 
@@ -63,11 +73,17 @@ pub enum UserEvent {
     MicChanged,
     /// The taskbar preview popup changed (see `previews`).
     Previews(previews::Scan),
+    /// Keyboards / mice changed (see `devices`).
+    Devices,
+    /// The volume knob asked for something (see `mediakeys`).
+    Key(mediakeys::KeyEvent),
 }
 
 const FRAME_ANIM: Duration = Duration::from_micros(16_667); // 60 fps while animating
 const FRAME_IDLE: Duration = Duration::from_micros(33_333); // 30 fps is plenty for capture
 const POLL: Duration = Duration::from_millis(1000);
+/// Put the key hook back this often (see `rearm_key_hook`).
+const KEY_HOOK_REARM: Duration = Duration::from_secs(5 * 60);
 /// While a covered window is minimized: how often to check whether it is
 /// being restored (one IsIconic per window — cheap).
 const RESTORE_POLL: Duration = Duration::from_millis(4);
@@ -139,6 +155,29 @@ struct App {
     autostart: bool,
     /// Physical cursor crossing (config `cursor_physical`, 2+ monitors).
     cursor_hook: Option<cursor::CursorHook>,
+    /// Knob and remapped keys of the active profile (see `mediakeys`).
+    key_hook: Option<mediakeys::KeyHook>,
+    /// The hook above also catches mouse buttons.
+    key_hook_mouse: bool,
+    /// When that hook went in: Windows may drop it silently (a slow
+    /// answer, sleep), so it's put back every few minutes.
+    key_hook_at: Instant,
+    /// The last poll: a long gap means the PC slept.
+    last_poll_at: Instant,
+    /// "DPI shift" is held: mice run at their shift DPI.
+    dpi_shift: bool,
+    /// Keyboards, mice, headsets (see `devices`) and their last list.
+    devices: Option<devices::Devices>,
+    dev_list: Vec<devices::Device>,
+    /// A profile switched on because its app is in front (else the one
+    /// chosen by hand, `cfg.devices.active`).
+    auto_profile: Option<usize>,
+    /// The profile just changed: show the island on the next UI tick.
+    show_profile: bool,
+    /// Devices told of their low battery (see `devices::newly_low`).
+    low_told: std::collections::HashSet<String>,
+    /// The exe in front at the last check (auto profiles switch on change).
+    fg_exe: String,
     /// The monitors as they really stand (mm), last handed to the hook.
     placed: Vec<monitors::Placed>,
     /// Covered windows lying only on monitors whose veil is off: their veil
@@ -149,6 +188,11 @@ struct App {
     relay: Option<(audio::Relay, (Vec<String>, String))>,
     /// "Install driver" was pressed: switch the sound on once the cable shows.
     audio_after_install: bool,
+    /// The microphone effect: watching it fall back, "hear yourself", and
+    /// when its view (registry, mic list) was last refreshed.
+    mic_watch: micfx::Watch,
+    listen: Option<audio::Listen>,
+    next_mic_refresh: Instant,
     next_sweep: Instant,
     icon_size: u32,
     /// (openness, vividness)
@@ -211,10 +255,24 @@ impl App {
             displays: monitors::list(),
             screen_free: HashSet::new(),
             cursor_hook: None,
+            key_hook: None,
+            key_hook_mouse: false,
+            key_hook_at: now,
+            last_poll_at: now,
+            dpi_shift: false,
+            devices: None,
+            dev_list: Vec::new(),
+            auto_profile: None,
+            show_profile: false,
+            low_told: Default::default(),
+            fg_exe: String::new(),
             autostart: autostart::is_on(),
             placed: Vec::new(),
             relay: None,
             audio_after_install: false,
+            mic_watch: micfx::Watch::default(),
+            listen: None,
+            next_mic_refresh: now,
             next_sweep: now,
             icon_size: tray_icon_size(),
             eye_from: eye,
@@ -292,6 +350,31 @@ impl App {
         });
         self.mic_active = activity::mic_in_use(&self.mic_ignore);
         audio::check_cable(self.cfg.teams_audio_device.clone());
+        let p = self.proxy.clone();
+        self.devices = Some(devices::Devices::start(move || {
+            let _ = p.send_event(UserEvent::Devices);
+        }));
+        let p = std::sync::Mutex::new(self.proxy.clone());
+        mediakeys::set_sink(move |e| {
+            if let Ok(p) = p.lock() {
+                let _ = p.send_event(UserEvent::Key(e));
+            }
+        });
+        headset::start();
+        if self.cfg.migrate() {
+            self.save_config();
+        }
+        self.apply_profile(false);
+        let d = &self.cfg.devices;
+        applog::line(&format!(
+            "running: {} profile(s), active \"{}\", knob press \"{}\", turn \"{}\", {} pin(s); key hook {}",
+            d.profiles.len(),
+            d.profiles.get(self.profile_now()).map_or("", |p| p.name.as_str()),
+            d.profiles.get(self.profile_now()).map_or("", |p| p.knob_press.as_str()),
+            d.profiles.get(self.profile_now()).map_or("", |p| p.knob_turn.as_str()),
+            self.cfg.tray_pins.len(),
+            self.hook_state(),
+        ));
         self.poll();
     }
 
@@ -304,6 +387,12 @@ impl App {
         self.reload_config_if_changed();
         self.displays = monitors::list();
         self.apply_cursor();
+        self.auto_switch_profile();
+        self.rearm_key_hook();
+        self.poll_mic();
+        // The taskbar's look (also follows a hand-edited config).
+        taskbar::push(&self.cfg.taskbar);
+        taskbar::refresh_view();
         // Task Manager / other tools can drop the entry: keep the switch true.
         self.autostart = autostart::is_on();
         let t1 = t0.elapsed();
@@ -425,8 +514,162 @@ impl App {
                 }
             }
         }
+        let devices_before = self.cfg.devices.clone();
         self.cfg = config::Config { enabled: self.cfg.enabled, ..fresh };
+        self.cfg.devices.fix();
         self.apply_perf();
+        if self.cfg.devices != devices_before {
+            self.apply_profile(false);
+        }
+    }
+
+    // ------------------------------------------------------------ devices --
+
+    /// The profile in effect: an app's, or the one chosen by hand.
+    fn profile_now(&self) -> usize {
+        let n = self.cfg.devices.profiles.len();
+        self.auto_profile.filter(|&i| i < n).unwrap_or(self.cfg.devices.active.min(n.saturating_sub(1)))
+    }
+
+    /// Bring the hook and the devices to the profile in effect; `indicate`:
+    /// it just changed, show it on the keyboard.
+    fn apply_profile(&mut self, indicate: bool) {
+        let i = self.profile_now();
+        let Some(p) = self.cfg.devices.profiles.get(i).cloned() else { return };
+        let map = mediakeys::KeyMap::of(&p, &self.cfg.devices);
+        let plain = map.is_plain();
+        let mouse = map.needs_mouse();
+        mediakeys::set_map(map);
+        if plain != self.key_hook.is_none() || (!plain && mouse != self.key_hook_mouse) {
+            self.key_hook = None; // unhook first
+            self.key_hook = (!plain).then(|| mediakeys::KeyHook::start(mouse));
+            self.key_hook_mouse = mouse;
+            self.key_hook_at = Instant::now();
+            applog::line(&format!("key hook: {}", self.hook_state()));
+        }
+        if !mouse {
+            self.dpi_shift = false;
+        }
+        if let Some(d) = &self.devices {
+            let mut dpi: std::collections::HashMap<String, u16> = p.dpi.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            if self.dpi_shift {
+                for dev in self.dev_list.iter().filter(|d| d.dpi.is_some()) {
+                    dpi.insert(dev.id.clone(), p.dpi_shift.get(&dev.id).copied().unwrap_or(devices::DPI_SHIFT));
+                }
+            }
+            // Into the mouse's memory: the profile's own DPI (never the shift).
+            let onboard = self
+                .dev_list
+                .iter()
+                .filter(|dev| dev.onboard && self.cfg.devices.onboard.contains(&dev.id))
+                .filter_map(|dev| {
+                    let now = dev.dpi?.now;
+                    Some((
+                        dev.id.clone(),
+                        devices::Onboard {
+                            dpi: p.dpi.get(&dev.id).copied().unwrap_or(now),
+                            levels: devices::dpi_stages(&p, dev),
+                            rate: p.rate.get(&dev.id).copied().or(dev.rate),
+                        },
+                    ))
+                })
+                .collect();
+            d.want(devices::Want {
+                light: Some((p.light[0], p.light[1], p.light[2])),
+                dpi,
+                rate: p.rate.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                onboard,
+            });
+            if indicate {
+                d.blink(i + 1, &self.cfg.devices.indicate);
+            }
+        }
+        if indicate && self.cfg.devices.indicate_screen {
+            self.show_profile = true;
+        }
+    }
+
+    /// A device just ran down to its notice level: the island says so.
+    fn tell_low_battery(&mut self) {
+        let low: Vec<island::LowBattery> = devices::newly_low(&self.dev_list, &self.cfg.devices.battery_alert, &mut self.low_told)
+            .into_iter()
+            .map(|d| island::LowBattery { name: d.name.strip_prefix("Logitech ").unwrap_or(&d.name).to_string(), kind: d.kind, pct: d.battery.map_or(0, |b| b.pct) })
+            .collect();
+        for b in low {
+            applog::line(&format!("low battery: {} {}%", b.name, b.pct));
+            self.ui.show_battery(b);
+        }
+    }
+
+    fn hook_state(&self) -> String {
+        match &self.key_hook {
+            None => "off (profile changes nothing)".into(),
+            Some(h) if !h.ok() => "FAILED to install".into(),
+            Some(_) if self.key_hook_mouse => "on (keys + mouse)".into(),
+            Some(_) => "on (keys)".into(),
+        }
+    }
+
+    /// Put the key hook back now and then, and after sleep: Windows drops
+    /// a low-level hook silently, and the knob would just mute again.
+    fn rearm_key_hook(&mut self) {
+        let now = Instant::now();
+        let slept = now - self.last_poll_at > Duration::from_secs(15);
+        self.last_poll_at = now;
+        let Some(h) = &self.key_hook else { return };
+        let due = slept || !h.ok() || now - self.key_hook_at > KEY_HOOK_REARM;
+        if !due || !mediakeys::idle() {
+            return;
+        }
+        self.key_hook = None;
+        self.key_hook = Some(mediakeys::KeyHook::start(self.key_hook_mouse));
+        self.key_hook_at = now;
+        if slept || self.key_hook.as_ref().is_some_and(|h| !h.ok()) {
+            applog::line(&format!("key hook put back{}: {}", if slept { " after sleep" } else { "" }, self.hook_state()));
+        }
+    }
+
+    /// Knob or tray: the next profile by hand (it wins over the app's
+    /// until another app comes to the front).
+    fn next_profile(&mut self) {
+        let n = self.cfg.devices.profiles.len();
+        if n < 2 {
+            if let Some(d) = &self.devices {
+                d.blink(1, &self.cfg.devices.indicate);
+            }
+            self.show_profile = self.cfg.devices.indicate_screen;
+            return;
+        }
+        self.cfg.devices.active = (self.profile_now() + 1) % n;
+        self.auto_profile = None;
+        self.save_config();
+        self.apply_profile(true);
+    }
+
+    /// Switch to a profile while one of its apps is in front.
+    fn auto_switch_profile(&mut self) {
+        let fg = win::foreground();
+        let pid = win::window_pid(fg);
+        if pid == 0 || pid == self.own_pid {
+            return; // our own windows don't count
+        }
+        let exe = apps::process_path(pid).map(|p| apps::exe_of(&p).to_lowercase()).unwrap_or_default();
+        if exe.is_empty() || exe == self.fg_exe {
+            return;
+        }
+        self.fg_exe = exe.clone();
+        let want = if self.cfg.devices.auto_apps {
+            self.cfg.devices.profiles.iter().position(|p| p.apps.iter().any(|a| a.eq_ignore_ascii_case(&exe)))
+        } else {
+            None
+        };
+        if want != self.auto_profile {
+            let before = self.profile_now();
+            self.auto_profile = want;
+            if self.profile_now() != before {
+                self.apply_profile(true);
+            }
+        }
     }
 
     /// Performance mode switched (or config loaded): veils go flat black
@@ -515,6 +758,42 @@ impl App {
             cursor_edge: self.cfg.cursor_edge,
             autostart: self.autostart,
             pins: ui::pins::parse(&self.cfg.tray_pins),
+            devices: self.dev_list.clone(),
+            dev_cfg: self.cfg.devices.clone(),
+            profile_now: self.profile_now(),
+            mic: self.cfg.mic.clone(),
+            mic_view: {
+                let mut v = micfx::view();
+                micfx::live(&mut v);
+                v
+            },
+            listening: self.listen.is_some(),
+            taskbar: self.cfg.taskbar.clone(),
+            tb_view: taskbar::view(),
+        }
+    }
+
+    /// The mic the effect is about: the chosen one or Windows' default.
+    fn mic_id(&self) -> String {
+        if !self.cfg.mic.device.is_empty() {
+            return self.cfg.mic.device.clone();
+        }
+        micfx::view().mics.iter().find(|m| m.2).map(|m| m.0.clone()).unwrap_or_default()
+    }
+
+    /// Once a second: settings to the effect, the fallback watch, now and
+    /// then the view (registry, mic list).
+    fn poll_mic(&mut self) {
+        micfx::push(&self.cfg.mic);
+        let installed = micfx::view().slot.ours;
+        let busy = self.mic_active || self.listen.is_some();
+        if let Some(text) = self.mic_watch.check(installed, self.cfg.mic.on, busy) {
+            applog::line(&format!("mic: {text}"));
+            self.ui.show_mic(text);
+        }
+        if Instant::now() >= self.next_mic_refresh {
+            micfx::refresh(self.cfg.mic.device.clone());
+            self.next_mic_refresh = Instant::now() + Duration::from_secs(3);
         }
     }
 
@@ -555,6 +834,9 @@ impl App {
     fn tick_ui(&mut self, el: &ActiveEventLoop) {
         let state = self.ui_state();
         let infos = self.notch_infos();
+        if std::mem::take(&mut self.show_profile) {
+            self.ui.show_profile(&state);
+        }
         let actions = self.ui.tick(&state, &infos);
         for (&t, c) in self.cloaks.iter_mut() {
             c.notch = self.ui.notch_hwnd(t);
@@ -601,6 +883,54 @@ impl App {
                     self.save_config();
                     self.poll();
                     audio::uninstall_cable(self.cfg.teams_audio_device.clone());
+                }
+                ui::UiAction::SetMic { cfg, save } => {
+                    let dev_changed = cfg.device != self.cfg.mic.device;
+                    if cfg.on && !self.cfg.mic.on {
+                        micfx::clear_fallback();
+                    }
+                    self.cfg.mic = cfg;
+                    micfx::push(&self.cfg.mic);
+                    if save {
+                        self.save_config();
+                    }
+                    if dev_changed {
+                        micfx::refresh(self.cfg.mic.device.clone());
+                        if self.listen.is_some() {
+                            self.listen = Some(audio::Listen::start(self.mic_id()));
+                        }
+                    }
+                }
+                ui::UiAction::MicInstall(id) => {
+                    if let Some((_, name, _)) = micfx::view().mics.iter().find(|m| m.0 == id) {
+                        self.cfg.mic.device_name = name.clone();
+                    }
+                    self.cfg.mic.device = id.clone();
+                    self.save_config();
+                    let again = id.clone();
+                    micfx::install(id, move |ok| {
+                        applog::line(&format!("mic effect install: {ok}"));
+                        micfx::refresh(again);
+                    });
+                    micfx::refresh(self.cfg.mic.device.clone());
+                }
+                ui::UiAction::MicRemove => {
+                    let id = self.mic_id();
+                    let again = self.cfg.mic.device.clone();
+                    micfx::remove(id, move |ok| {
+                        applog::line(&format!("mic effect removed: {ok}"));
+                        micfx::refresh(again);
+                    });
+                    micfx::refresh(self.cfg.mic.device.clone());
+                }
+                ui::UiAction::MicRetry => {
+                    micfx::clear_fallback();
+                    self.cfg.mic.on = true;
+                    self.save_config();
+                    micfx::push(&self.cfg.mic);
+                }
+                ui::UiAction::MicListen(on) => {
+                    self.listen = if on { Some(audio::Listen::start(self.mic_id())) } else { None };
                 }
                 ui::UiAction::SetAudioOut { id, name } => {
                     // The relay picks it up within a second, no restart.
@@ -683,6 +1013,70 @@ impl App {
                         self.next_tick = Instant::now();
                     }
                 }
+                ui::UiAction::SetDevices(mut d) => {
+                    d.fix();
+                    // A notice level just set: weighed afresh (already under
+                    // it: shown now).
+                    let alerts_before = self.cfg.devices.battery_alert.clone();
+                    for (id, v) in &d.battery_alert {
+                        if alerts_before.get(id) != Some(v) {
+                            self.low_told.remove(id);
+                        }
+                    }
+                    let chose = d.active != self.cfg.devices.active || d.profiles.len() != self.cfg.devices.profiles.len();
+                    let before = self.profile_now();
+                    self.cfg.devices = d;
+                    if chose {
+                        // Picked by hand: it wins until another app is in front.
+                        self.auto_profile = None;
+                    }
+                    if !self.cfg.devices.auto_apps {
+                        self.auto_profile = None;
+                    }
+                    self.save_config();
+                    self.apply_profile(self.profile_now() != before);
+                    self.tell_low_battery();
+                }
+                ui::UiAction::NextProfile => self.next_profile(),
+                ui::UiAction::ExportProfile => {
+                    if let Some(text) = self.cfg.devices.export_all() {
+                        if let Some(path) = actions::save_file(self.ui.settings_hwnd(), "Сохранить профили и настройки устройств", "Профили aobs.aobs-profiles", PROFILE_SAVE) {
+                            let _ = std::fs::write(path, text);
+                        }
+                    }
+                }
+                ui::UiAction::ImportProfile => {
+                    let path = actions::open_file(self.ui.settings_hwnd(), "Загрузить профили", PROFILE_OPEN);
+                    let mut d = self.cfg.devices.clone();
+                    let got = path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| d.import_file(&s, config::MAX_PROFILES));
+                    if let Some(got) = got {
+                        if let config::Imported::Profile(i) = got {
+                            d.active = i;
+                        }
+                        d.fix();
+                        self.cfg.devices = d;
+                        self.auto_profile = None;
+                        self.save_config();
+                        self.apply_profile(true);
+                    }
+                }
+                ui::UiAction::PreviewIndicate(how) => {
+                    if how == "screen" {
+                        let state = self.ui_state();
+                        self.ui.show_profile(&state);
+                    } else if let Some(d) = &self.devices {
+                        d.blink(self.profile_now() + 1, &how);
+                    }
+                }
+                ui::UiAction::SetTaskbar { cfg, save } => {
+                    self.cfg.taskbar = cfg;
+                    taskbar::push(&self.cfg.taskbar);
+                    if save {
+                        self.save_config();
+                    }
+                }
+                ui::UiAction::TaskbarPreview(p) => taskbar::preview(p),
+                ui::UiAction::TaskbarCloseTtb => taskbar::close_ttb(),
                 ui::UiAction::Quit => self.quit(el),
             }
         }
@@ -721,6 +1115,11 @@ impl App {
     }
 
     fn quit(&mut self, el: &ActiveEventLoop) {
+        applog::line("quit");
+        taskbar::stop(); // Windows' own look back
+        if let Some(d) = self.devices.take() {
+            d.stop(); // mice back on their saved profiles
+        }
         self.relay = None; // puts Teams back on its own output
         self.ui = ui::Ui::new();
         self.cloaks.clear();
@@ -1249,6 +1648,69 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Tray(TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. }) => self.ui.prewarm(),
             UserEvent::Tray(_) => {}
             UserEvent::Previews(scan) => self.on_previews(scan),
+            UserEvent::Devices => {
+                if let Some(d) = &self.devices {
+                    let mem = |l: &[devices::Device]| l.iter().filter(|d| d.onboard && d.dpi.is_some()).map(|d| d.id.clone()).collect::<Vec<_>>();
+                    let before = mem(&self.dev_list);
+                    self.dev_list = d.list();
+                    // A mouse with memory came: tell the devices what to keep there.
+                    if mem(&self.dev_list) != before && !self.cfg.devices.onboard.is_empty() {
+                        self.apply_profile(false);
+                    }
+                    self.tell_low_battery();
+                }
+            }
+            UserEvent::Key(mediakeys::KeyEvent::NextProfile) => {
+                applog::line("key: next profile");
+                self.next_profile();
+            }
+            UserEvent::Key(mediakeys::KeyEvent::Profile(i)) => {
+                let i = i as usize;
+                if i < self.cfg.devices.profiles.len() && (i != self.profile_now() || self.auto_profile.is_some()) {
+                    self.cfg.devices.active = i;
+                    self.auto_profile = None;
+                    self.save_config();
+                    self.apply_profile(true);
+                }
+            }
+            UserEvent::Key(mediakeys::KeyEvent::Dpi(step)) => {
+                let i = self.profile_now();
+                let mice: Vec<devices::Device> = self.dev_list.iter().filter(|d| d.online && d.dpi.is_some()).cloned().collect();
+                if let Some(p) = self.cfg.devices.profiles.get_mut(i) {
+                    for dev in &mice {
+                        let dpi = dev.dpi.unwrap();
+                        let stages = devices::dpi_stages(p, dev);
+                        let now = p.dpi.get(&dev.id).copied().unwrap_or(dpi.now);
+                        let at = stages.iter().position(|&s| s >= now).unwrap_or(stages.len() - 1);
+                        let next = match step {
+                            0 if stages.get(at) == Some(&now) => stages[(at + 1) % stages.len()],
+                            0 => stages[at],
+                            1 => stages.iter().copied().find(|&s| s > now).unwrap_or(now),
+                            _ => stages.iter().rev().copied().find(|&s| s < now).unwrap_or(now),
+                        };
+                        p.dpi.insert(dev.id.clone(), next);
+                    }
+                }
+                self.save_config();
+                self.apply_profile(false);
+            }
+            UserEvent::Key(mediakeys::KeyEvent::DpiShift(on)) => {
+                if self.dpi_shift != on {
+                    self.dpi_shift = on;
+                    self.apply_profile(false);
+                }
+            }
+            UserEvent::Key(mediakeys::KeyEvent::Light(d)) => {
+                let i = self.profile_now();
+                if let Some(p) = self.cfg.devices.profiles.get_mut(i) {
+                    let b = (p.light[1] as i32 + d as i32).clamp(0, 4) as u8;
+                    if b != p.light[1] {
+                        p.light[1] = b;
+                        self.save_config();
+                        self.apply_profile(false);
+                    }
+                }
+            }
             UserEvent::MicChanged => {
                 self.mic_active = activity::mic_in_use(&self.mic_ignore);
                 if self.mic_active {
@@ -1339,6 +1801,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Tray popup, settings window, notches (input, springs, hover polling).
         // Desktop shortcut (or `--open`): show the settings window.
+        if let Some(text) = ui::ipc::take_say() {
+            self.ui.show_mic(Box::leak(text.into_boxed_str())); // tests only: a few per run
+        }
         if ui::ipc::take_open_request() {
             let state = self.ui_state();
             self.ui.open_settings(&state);
@@ -1367,6 +1832,188 @@ impl ApplicationHandler<UserEvent> for App {
             self.fine_timer = watching;
         }
         el.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+/// `aobs --render-devart <dir>`: the device drawings alone, big, into PNGs
+/// (for comparing them with photos of the real things).
+fn render_devart(dir: std::path::PathBuf) {
+    use ui::{devart, gfx};
+    ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(g) = gfx::Gfx::new() else { return eprintln!("no gfx") };
+    let none = |_: u32| 0.0;
+    let r = |w: f32, h: f32| gfx::R::new(40.0, 40.0, w - 80.0, h - 80.0);
+    let kb = |light: (u8, u8, u8)| {
+        move |cv: &gfx::Canvas| {
+            devart::keyboard(cv, r(1600.0, 720.0), &devart::KbLook { light, t: 1.3, detail: true, key_hl: &none, bound: &[], knob_hl: 0.0, accent: gfx::theme::ACCENT });
+        }
+    };
+    ui::snapshot::render(&g, 1600, 720, 1.0, kb((20, 0, 0)), &dir.join("kb-off.png"));
+    ui::snapshot::render(&g, 1600, 720, 1.0, kb((0, 4, 2)), &dir.join("kb-lit.png"));
+    // Every light effect at speed 3, a few moments apart (to set side by
+    // side with films of the board). AOBS_RENDER_MODES may be "step,count".
+    if let Some(v) = std::env::var_os("AOBS_RENDER_MODES") {
+        let v = v.to_string_lossy();
+        let mut it = v.split(',').map(|x| x.trim().parse::<f32>().ok());
+        let step = it.next().flatten().unwrap_or(0.27);
+        let count = it.next().flatten().map_or(8, |n| n as usize);
+        for &(mode, _) in devices::aula::MODES.iter() {
+            for i in 0..count {
+                let t = i as f32 * step;
+                ui::snapshot::render(&g, 800, 360, 0.5, |cv| {
+                    devart::keyboard(cv, r(1600.0, 720.0), &devart::KbLook { light: (mode, 4, 3), t, detail: false, key_hl: &none, bound: &[], knob_hl: 0.0, accent: gfx::theme::ACCENT });
+                }, &dir.join(format!("mode-{mode:02}-{i}.png")));
+            }
+        }
+    }
+    ui::snapshot::render(&g, 800, 900, 1.0, |cv| {
+        devart::mouse(cv, r(800.0, 900.0), &devart::MouseLook { detail: true, hl: &none, accent: gfx::theme::ACCENT, variant: 1 });
+    }, &dir.join("mouse.png"));
+    ui::snapshot::render(&g, 800, 900, 1.0, |cv| {
+        devart::mouse(cv, r(800.0, 900.0), &devart::MouseLook { detail: true, hl: &|_| 1.0, accent: gfx::theme::ACCENT, variant: 1 });
+    }, &dir.join("mouse-lit.png"));
+    ui::snapshot::render(&g, 900, 860, 1.0, |cv| devart::headset(cv, r(900.0, 860.0)), &dir.join("headset.png"));
+    // The faceless ones, for devices we don't know.
+    ui::snapshot::render(&g, 1600, 560, 1.0, |cv| {
+        devart::layout(cv, r(1600.0, 560.0), &devart::KbLook { light: (20, 0, 0), t: 0.0, detail: true, key_hl: &|vk| if vk == 0x4B { 1.0 } else { 0.0 }, bound: &[0x14], knob_hl: 0.0, accent: gfx::theme::ACCENT });
+    }, &dir.join("kb-layout.png"));
+    ui::snapshot::render(&g, 800, 900, 1.0, |cv| {
+        devart::mouse_plain(cv, r(800.0, 900.0), &devart::MouseLook { detail: true, hl: &|vk| if vk == 2 { 1.0 } else { 0.0 }, accent: gfx::theme::ACCENT, variant: 0 });
+    }, &dir.join("mouse-plain.png"));
+    ui::snapshot::render(&g, 900, 860, 1.0, |cv| devart::headset_plain(cv, r(900.0, 860.0)), &dir.join("headset-plain.png"));
+    ui::snapshot::render(&g, 900, 660, 1.0, |cv| devart::gadget(cv, r(900.0, 660.0)), &dir.join("gadget.png"));
+    ui::snapshot::render(&g, 1000, 120, 1.0, |cv| {
+        for (i, vk) in devart::MEDIA_KEYS.into_iter().enumerate() {
+            devart::media_icon(cv, gfx::R::new(10.0 + i as f32 * 54.0, 30.0, 44.0, 44.0), vk, gfx::theme::TEXT);
+        }
+    }, &dir.join("media-icons.png"));
+    // Small, as in the sidebar.
+    ui::snapshot::render(&g, 700, 60, 1.0, |cv| {
+        use devart::Art;
+        for (i, a) in [Art::F75, Art::Layout, Art::ProX2(1), Art::Mouse, Art::G435, Art::Headset, Art::Gadget].into_iter().enumerate() {
+            devart::any(cv, gfx::R::new(10.0 + i as f32 * 95.0, 7.0, 66.0, 46.0), a, 1.3, (0, 4, 2), false);
+        }
+    }, &dir.join("small.png"));
+}
+
+/// `aobs --render-mic <dir>`: the microphone page and its island notice,
+/// offscreen into PNGs.
+fn render_mic(dir: std::path::PathBuf) {
+    use micfx::{Slot, Status, View};
+    ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(g) = ui::gfx::Gfx::new() else { return eprintln!("no gfx") };
+    let mics = vec![
+        ("{0.0.1.00000000}.{8439e648-ef47-408b-86ef-43ff412c6a25}".to_string(), "Микрофон (G435 Wireless Gaming Headset)".to_string(), true),
+        ("{0.0.1.00000000}.{68cfd8e4-b0d2-4a20-b119-c27643ac2ac7}".to_string(), "Microphone Array (Realtek(R) Audio)".to_string(), false),
+    ];
+    let base = ui::UiState { enabled: true, palette: "mist".into(), auto: true, pins: vec![ui::pins::Pin::AltTab, ui::pins::Pin::Denoise], ..Default::default() };
+    let view = |status: Status, ours: bool| View {
+        status,
+        mics: mics.clone(),
+        slot: Slot { ours, other: if ours { None } else { Some("Clownfish APO".into()) }, new_style: false },
+        level_in: 0.4,
+        level_out: 0.3,
+        latency_ms: 49,
+        ..Default::default()
+    };
+    let mut on = config::MicCfg { pitch: 5.0, glitch_on: true, ..Default::default() };
+    on.device = mics[0].0.clone();
+    let cases: Vec<(&str, f32, ui::UiState)> = vec![
+        ("m1-absent", 0.0, ui::UiState { mic_view: view(Status::Absent, false), ..base.clone() }),
+        ("m2-running", 0.0, ui::UiState { mic: on.clone(), mic_view: view(Status::Running, true), ..base.clone() }),
+        ("m3-running-mid", 420.0, ui::UiState { mic: on.clone(), mic_view: view(Status::Running, true), ..base.clone() }),
+        ("m4-running-bottom", 2000.0, ui::UiState { mic: on.clone(), mic_view: view(Status::Running, true), listening: true, ..base.clone() }),
+        ("m5-fallback", 0.0, ui::UiState { mic: on.clone(), mic_view: view(Status::Fallback, true), ..base.clone() }),
+        ("m6-giant", 420.0, ui::UiState { mic: config::MicCfg { pitch: -12.0, ..on.clone() }, mic_view: view(Status::Running, true), ..base.clone() }),
+        ("m7-chipmunk", 420.0, ui::UiState { mic: config::MicCfg { pitch: 12.0, ..on.clone() }, mic_view: view(Status::Running, true), ..base.clone() }),
+        ("m8-main", -1.0, ui::UiState { mic: on.clone(), mic_view: view(Status::Running, true), ..base.clone() }),
+    ];
+    for (name, scroll, state) in cases {
+        let Some(mut s) = settings::Settings::open(&g, &state) else { continue };
+        if scroll >= 0.0 {
+            s.debug_mic(scroll);
+        } else {
+            s.debug_scroll(560.0);
+        }
+        for _ in 0..90 {
+            s.tick(&g, 1.0 / 60.0, &state);
+        }
+        let path = dir.join(format!("{name}.png"));
+        s.debug_snapshot(&g, &state, path.clone());
+        println!("{}", path.display());
+    }
+    if let Some(mut i) = island::Island::new_mic(&g, "Без эффектов — голос как обычно") {
+        let path = dir.join("m9-island.png");
+        i.debug_snapshot(&g, 1.0, path.clone());
+        println!("{}", path.display());
+    }
+}
+
+/// `aobs --render-taskbar <dir>`: the taskbar page and its editors, drawn
+/// offscreen into PNGs (never shown, the taskbar itself is not touched).
+fn render_taskbar(dir: std::path::PathBuf) {
+    use taskbar::{Kind, View};
+    ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(g) = ui::gfx::Gfx::new() else { return eprintln!("no gfx") };
+    let mut tbc = config::TaskbarCfg { on: true, ..Default::default() };
+    tbc.maximized.rules.push(config::TbRule { app: "chrome.exe".into(), look: config::TbLook { accent: "acrylic".into(), color: "#1C1C1E99".into(), ..Default::default() }, ..Default::default() });
+    tbc.visible.on = true;
+    tbc.visible.color = "#0A84FF40".into();
+    tbc.ignore_apps.push("telegram.exe".into());
+    let view = View { kind: Kind::Classic, win11: false, now: Some((2, None)), ttb_running: true };
+    let base = ui::UiState {
+        enabled: true,
+        palette: "mist".into(),
+        auto: true,
+        pins: vec![ui::pins::Pin::AltTab, ui::pins::Pin::Taskbar],
+        taskbar: tbc.clone(),
+        tb_view: view.clone(),
+        ..Default::default()
+    };
+    let off = ui::UiState { taskbar: config::TaskbarCfg { on: false, ..Default::default() }, tb_view: View { ttb_running: false, ..view.clone() }, ..base.clone() };
+    let w11 = ui::UiState { tb_view: View { win11: true, kind: Kind::Mixed, ttb_running: false, ..view.clone() }, ..base.clone() };
+    let x11 = ui::UiState { tb_view: View { win11: true, kind: Kind::Xaml, ttb_running: false, ..view.clone() }, ..base.clone() };
+    // (name, state, page scroll, layers, layer scroll; -1: the main page)
+    let cases: Vec<(&str, ui::UiState, f32, &str, f32)> = vec![
+        ("t0-main", base.clone(), -1.0, "", 0.0),
+        ("t1-page", base.clone(), 0.0, "", 0.0),
+        ("t2-page-bottom", base.clone(), 2000.0, "", 0.0),
+        ("t3-page-off", off.clone(), 0.0, "", 0.0),
+        ("t4-edit-desktop", base.clone(), 0.0, "edit:0", 0.0),
+        ("t5-edit-desktop-mid", base.clone(), 0.0, "edit:0", 360.0),
+        ("t6-edit-max", base.clone(), 0.0, "edit:2", 0.0),
+        ("t7-edit-max-bottom", base.clone(), 0.0, "edit:2", 2000.0),
+        ("t8-rule", base.clone(), 0.0, "edit:2,rule:2:0", 2000.0),
+        ("t9-pick", base.clone(), 0.0, "edit:2,pick:2", 0.0),
+        ("t10-ignore", base.clone(), 0.0, "ignore", 0.0),
+        ("t11-edit-start-off", ui::UiState { taskbar: config::TaskbarCfg { start: config::TbLook { on: false, ..tbc.start.clone() }, ..tbc.clone() }, ..base.clone() }, 0.0, "edit:3", 0.0),
+        ("t12-win11-edit", w11.clone(), 0.0, "edit:1", 400.0),
+        ("t13-win11-xaml", x11.clone(), 0.0, "", 0.0),
+        ("t14-edit-opaque", ui::UiState { taskbar: config::TaskbarCfg { desktop: config::TbLook { accent: "opaque".into(), color: "#5E5CE6FF".into(), ..tbc.desktop.clone() }, ..tbc.clone() }, ..base.clone() }, 0.0, "edit:0", 300.0),
+        ("t15-edit-acrylic", ui::UiState { taskbar: config::TaskbarCfg { desktop: config::TbLook { accent: "acrylic".into(), color: "#0A84FF66".into(), ..tbc.desktop.clone() }, ..tbc.clone() }, ..base.clone() }, 0.0, "edit:0", 300.0),
+    ];
+    for (name, state, scroll, over, lscroll) in cases {
+        let Some(mut s) = settings::Settings::open(&g, &state) else { continue };
+        if scroll >= 0.0 {
+            s.debug_taskbar(scroll, over);
+        } else {
+            s.debug_scroll(560.0);
+        }
+        for _ in 0..90 {
+            s.tick(&g, 1.0 / 60.0, &state);
+        }
+        if lscroll > 0.0 {
+            s.debug_tb_scroll(lscroll);
+            for _ in 0..30 {
+                s.tick(&g, 1.0 / 60.0, &state);
+            }
+        }
+        let path = dir.join(format!("{name}.png"));
+        s.debug_snapshot(&g, &state, path.clone());
+        println!("{}", path.display());
     }
 }
 
@@ -1418,6 +2065,151 @@ fn render_settings(dir: std::path::PathBuf) {
         let path = dir.join(format!("{name}.png"));
         s.debug_snapshot(&g, &state, path.clone());
         println!("{}", path.display());
+    }
+    // Devices: the page at the top / middle / bottom, a picker, a remap
+    // being read, and the main page's entry.
+    {
+        use devices::{Battery, Device, Dpi, Kind};
+        use ui::pins::Pin;
+        let devs = vec![
+            Device { id: devices::AULA_ID.into(), name: "AULA F75".into(), kind: Kind::Keyboard, online: true, light: true, ..Default::default() },
+            Device {
+                id: "logi:c54d:pro x 2".into(),
+                name: "PRO X 2".into(),
+                kind: Kind::Mouse,
+                online: true,
+                battery: Some(Battery { pct: 95, charging: false }),
+                onboard: true,
+                dpi: Some(Dpi { now: 1200, min: 100, max: 44000 }),
+                rates: vec![125, 250, 500, 1000, 2000, 4000, 8000],
+                rate: Some(1000),
+                variant: 1,
+                ..Default::default()
+            },
+            Device { id: "plain:0acb".into(), name: "Logitech G435".into(), kind: Kind::Headset, online: true, plain: true, battery: Some(Battery { pct: 12, charging: true }), ..Default::default() },
+        ];
+        let mut cfg = config::DevicesCfg::default();
+        cfg.profiles[0].knob_press = "play".into();
+        cfg.profiles.push(config::Profile {
+            icon: "music".into(),
+            name: "Музыка".into(),
+            knob_turn: "tracks".into(),
+            apps: vec!["spotify.exe".into()],
+            light: [2, 3, 2],
+            ..Default::default()
+        });
+        cfg.profiles.push(config::Profile {
+            icon: "games".into(),
+            name: "Игры".into(),
+            remaps: vec![
+                config::Remap { from: 0x7C, to: 0x4D, mods: 3, ..Default::default() },
+                config::Remap { from: 0x14, to: 0x1B, mods: 0, ..Default::default() },
+                config::Remap { from: 0x05, to: 0x5A, mods: 1, ..Default::default() },
+                config::Remap { from: 0x06, act: "dpi:shift".into(), ..Default::default() },
+                config::Remap { from: 0x04, act: "macro:Макрос 1".into(), ..Default::default() },
+                config::Remap { from: 0x7B, act: "url:youtube.com".into(), ..Default::default() },
+                config::Remap { from: 0x7D, act: "profile:Основной".into(), ..Default::default() },
+                config::Remap { from: mediakeys::combo_code(0x75, 1), act: "profile:next".into(), ..Default::default() },
+                config::Remap { from: mediakeys::KNOB_PRESS, act: "profile:next".into(), ..Default::default() },
+                config::Remap { from: headset::encode(&[1, 2]), act: "tap:179".into(), ..Default::default() },
+                config::Remap { from: headset::encode(&[2, 2]), act: "tap:176".into(), ..Default::default() },
+            ],
+            light: [10, 4, 3],
+            ..Default::default()
+        });
+        cfg.macros.push(config::Macro {
+            name: "Макрос 1".into(),
+            steps: vec![(0x11, false, 0), (0x43, false, 60), (0x43, true, 40), (0x11, true, 30)],
+            repeat: "hold".into(),
+        });
+        cfg.active = 2;
+        let state = ui::UiState { devices: devs, dev_cfg: cfg, profile_now: 2, pins: vec![Pin::AltTab, Pin::Profile, Pin::bat("logi:c54d:pro x 2"), Pin::bat("plain:0acb")], ..st(true, A::Idle, Some(true)) };
+        let empty = ui::UiState { devices: Vec::new(), ..state.clone() };
+        // The mouse out of touch (charge unknown), with a notice set.
+        let mut lost = state.clone();
+        lost.devices[1].online = false;
+        lost.dev_cfg.battery_alert.insert("logi:c54d:pro x 2".into(), 20);
+        for (name, y, nav, tab, over, s0) in [
+            ("d1-kb-light", 0.0, "kb", 0, "", &state),
+            ("d1b-kb-light-bottom", 10_000.0, "kb", 0, "", &state),
+            ("d2-kb-keys", 0.0, "kb", 1, "", &state),
+            ("d2b-kb-keys-list", 10_000.0, "kb", 1, "", &state),
+            ("d2c-kb-capture", 10_000.0, "kb", 1, "capture", &state),
+            ("d3-kb-knob", 0.0, "kb", 2, "", &state),
+            ("d4-mouse-buttons", 0.0, "mouse", 0, "", &state),
+            ("d4b-mouse-buttons-bottom", 10_000.0, "mouse", 0, "", &state),
+            ("d5-mouse-dpi", 0.0, "mouse", 1, "", &state),
+            ("d5b-mouse-dpi-bottom", 10_000.0, "mouse", 1, "", &state),
+            ("d6-headset", 0.0, "headset", 0, "", &state),
+            ("d6b-headset-rec", 0.0, "headset", 0, "hsrec", &state),
+            ("d6c-pick-gesture", 0.0, "headset", 0, "bind:1200011", &state),
+            ("d7-profiles", 0.0, "#profiles", 0, "", &state),
+            ("d7b-profiles-bottom", 10_000.0, "#profiles", 0, "", &state),
+            ("d7c-profiles-next-capture", 10_000.0, "#profiles", 0, "nextcap", &state),
+            ("d7d-profiles-next-clash", 10_000.0, "#profiles", 0, "nextclash", &state),
+            ("d8-pick-bind-mouse", 0.0, "mouse", 0, "bind:5", &state),
+            ("d8b-pick-bind-combo", 0.0, "kb", 1, "combo:7b", &state),
+            ("d9-pick-turn", 0.0, "kb", 2, "turn", &state),
+            ("d9b-pick-apps", 0.0, "#profiles", 0, "apps", &state),
+            ("d10-no-devices", 0.0, "kb", 0, "", &empty),
+            ("d10b-no-devices-mouse", 0.0, "mouse", 0, "", &empty),
+            ("d8c-pick-palette", 0.0, "kb", 1, "bind:14", &state),
+            ("d12-menu", 0.0, "mouse", 0, "menu:1", &state),
+            ("d12b-menu-bind", 0.0, "mouse", 0, "menucap:0", &state),
+            ("d12c-menu-typing", 0.0, "#profiles", 0, "menutype:2", &state),
+            ("d12d-pick-indicate", 0.0, "#profiles", 0, "indicate", &state),
+            ("d13-pick-actions", 0.0, "mouse", 0, "bindend:4", &state),
+            ("d13b-macro-rec", 0.0, "mouse", 0, "macrorec:5", &state),
+            ("d13c-text-typing", 0.0, "mouse", 0, "texttype:5", &state),
+            ("d14-bell", 0.0, "mouse", 0, "bell", &state),
+            ("d14b-bell-typing", 0.0, "mouse", 0, "belltype", &state),
+            ("d14c-bell-set", 0.0, "mouse", 0, "bell", &lost),
+            ("d14d-mouse-lost", 0.0, "mouse", 0, "", &lost),
+        ] {
+            let Some(mut s) = settings::Settings::open(&g, s0) else { continue };
+            s.debug_devices(s0, y, nav, tab, over);
+            for _ in 0..90 {
+                s.tick(&g, 1.0 / 60.0, s0);
+            }
+            if ["bindend:", "macrorec:", "texttype:"].iter().any(|p| over.starts_with(p)) {
+                s.debug_pick_end();
+                for _ in 0..90 {
+                    s.tick(&g, 1.0 / 60.0, s0);
+                }
+            }
+            let path = dir.join(format!("{name}.png"));
+            s.debug_snapshot(&g, s0, path.clone());
+            println!("{}", path.display());
+        }
+        // The card widening on the way in.
+        if let Some(mut s) = settings::Settings::open(&g, &state) {
+            s.debug_devices(&state, 0.0, "kb", 0, "");
+            for _ in 0..30 {
+                s.tick(&g, 1.0 / 60.0, &state);
+            }
+            s.debug_midway(0.5);
+            let path = dir.join("d11-widening.png");
+            s.debug_snapshot(&g, &state, path.clone());
+            println!("{}", path.display());
+        }
+        if let Some(mut s) = settings::Settings::open(&g, &state) {
+            for _ in 0..90 {
+                s.tick(&g, 1.0 / 60.0, &state);
+            }
+            s.debug_scroll(10_000.0);
+            for _ in 0..90 {
+                s.tick(&g, 1.0 / 60.0, &state);
+            }
+            let path = dir.join("d0-main-entry.png");
+            s.debug_snapshot(&g, &state, path.clone());
+            println!("{}", path.display());
+        }
+        let icon = win::Rect { x: 1800, y: 1060, w: 24, h: 24 };
+        if let Some(mut p) = popup::Popup::open(&g, icon, &state) {
+            let path = dir.join("d10-popup.png");
+            p.debug_snapshot(&g, &state, path.clone());
+            println!("{}", path.display());
+        }
     }
     // Tray pins: the sheet (adding, then a row lifted), the manager page,
     // the main page's bottom, and the popup itself.
@@ -1626,6 +2418,32 @@ fn render_settings(dir: std::path::PathBuf) {
             println!("{}", p.display());
         }
     }
+    // The profile island, half out and open.
+    {
+        let mut cfg = config::DevicesCfg::default();
+        cfg.profiles.push(config::Profile { icon: "music".into(), name: "Музыка".into(), ..Default::default() });
+        cfg.profiles.push(config::Profile { icon: "games".into(), name: "Игры".into(), ..Default::default() });
+        let state = ui::UiState { dev_cfg: cfg, profile_now: 1, ..Default::default() };
+        for (name, t) in [("i1-island-open", 1.0), ("i2-island-half", 0.45)] {
+            if let Some(mut i) = island::Island::new(&g, &state) {
+                let path = dir.join(format!("{name}.png"));
+                i.debug_snapshot(&g, t, path.clone());
+                println!("{}", path.display());
+            }
+        }
+        // A low battery.
+        for (name, t, kind, dev, pct) in [
+            ("i3-battery-mouse", 1.0, devices::Kind::Mouse, "PRO X Superlight 2", 15),
+            ("i4-battery-headset", 1.0, devices::Kind::Headset, "G435", 9),
+            ("i5-battery-half", 0.45, devices::Kind::Mouse, "PRO X Superlight 2", 15),
+        ] {
+            if let Some(mut i) = island::Island::new_battery(&g, island::LowBattery { name: dev.into(), kind, pct }) {
+                let path = dir.join(format!("{name}.png"));
+                i.debug_snapshot(&g, t, path.clone());
+                println!("{}", path.display());
+            }
+        }
+    }
     // Notch over a hidden window: at rest and open, hidden and shown.
     for (name, revealed, open, compact) in [
         ("n1-rest", false, false, false),
@@ -1685,6 +2503,90 @@ fn render_settings(dir: std::path::PathBuf) {
     }
 }
 
+/// Is some ancestor of this process a packaged (MSIX) app, e.g. a dev build
+/// started from the Claude app? Such a tree has no package identity of its
+/// own, yet a folder it creates in %APPDATA% lands in the package's private
+/// cache and shadows the real one from then on.
+fn under_packaged_app() -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut parent = std::collections::HashMap::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
+        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut ok = Process32FirstW(snap, &mut e).is_ok();
+        while ok {
+            parent.insert(e.th32ProcessID, e.th32ParentProcessID);
+            ok = Process32NextW(snap, &mut e).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    let mut pid = std::process::id();
+    for _ in 0..12 {
+        let Some(&p) = parent.get(&pid) else { return false };
+        if p == 0 || p == pid {
+            return false;
+        }
+        pid = p;
+        let image = unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { continue };
+            let mut buf = [0u16; 1024];
+            let mut n = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                continue;
+            }
+            String::from_utf16_lossy(&buf[..n as usize]).to_lowercase()
+        };
+        if image.contains("\\windowsapps\\") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Started under a packaged app (a dev build launched from the Claude app):
+/// its %APPDATA% writes can end up in that package's private cache, so the
+/// profiles, binds and pins set there never reach the copy the shortcut and
+/// the Start menu start. Hand the launch to WMI, which starts processes
+/// outside that tree, and step aside. True if the outside copy was started.
+fn relaunch_outside_package() -> bool {
+    use std::os::windows::process::CommandExt;
+    if !under_packaged_app() {
+        return false;
+    }
+    // Deliberate scratch runs whose env vars WMI wouldn't carry over.
+    if ["AOBS_ALLOW_MULTI", "AOBS_HOOK_INJECTED", "AOBS_STAY_IN_PACKAGE"].iter().any(|v| std::env::var_os(v).is_some()) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let quote = |s: &str| format!("\"{s}\"").replace('\'', "''");
+    let mut line = quote(&exe.display().to_string());
+    for a in std::env::args().skip(1) {
+        line.push(' ');
+        line.push_str(&quote(&a));
+    }
+    let dir = exe.parent().map(|d| d.display().to_string()).unwrap_or_default().replace('\'', "''");
+    let script = format!(
+        "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine='{line}'; CurrentDirectory='{dir}'}}; exit $r.ReturnValue"
+    );
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ok = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success());
+    applog::line(&format!("started under a packaged app: relaunch through WMI {}", if ok { "done" } else { "failed, staying" }));
+    ok
+}
+
 /// Only one aobs at a time: two copies each keep stacking their own overlays
 /// right above the same window and fight over z-order every frame, which
 /// churns the window manager hard enough to make the covered app stall
@@ -1704,12 +2606,62 @@ fn single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
     Some(h)
 }
 
+/// Files every profile and device setting is saved to.
+const PROFILE_SAVE: &[(&str, &str)] = &[("Профили aobs", "*.aobs-profiles")];
+/// Files read back: the whole set, or one profile (older files).
+const PROFILE_OPEN: &[(&str, &str)] = &[("Профили aobs", "*.aobs-profiles;*.aobs-profile"), ("Все файлы", "*.*")];
+
 fn main() {
+    // The elevated helper that puts the mic effect in / takes it out.
+    if let Some(code) = micfx::setup_main(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    if let Some(text) = std::env::args().skip_while(|a| a != "--say").nth(1) {
+        std::process::exit(if ui::ipc::ask_running_to_say(&text) { 0 } else { 1 });
+    }
+    if std::env::args().any(|a| a == "--micfx-status") {
+        return micfx::print_status();
+    }
+    if let Some(id) = std::env::args().skip_while(|a| a != "--mic-open").nth(1) {
+        println!("{:?}", audio::mic_opens(&id, 1500));
+        return;
+    }
     if std::env::args().any(|a| a == "--audio-probe") {
         return audio::probe();
     }
+    if std::env::args().any(|a| a == "--headset-log") {
+        return headset::debug_log();
+    }
+    if std::env::args().any(|a| a == "--onboard-probe") {
+        let arg = |k: usize| std::env::args().skip_while(|a| a != "--onboard-probe").nth(k).and_then(|v| v.parse::<u64>().ok());
+        print!("{}", devices::onboard_probe(arg(1).unwrap_or(900) as u16, arg(2).unwrap_or(0)));
+        return;
+    }
+    if std::env::args().any(|a| a == "--onboard-reload") {
+        print!("{}", devices::onboard_reload());
+        return;
+    }
+    if std::env::args().any(|a| a == "--onboard-dump") {
+        print!("{}", devices::onboard_dump());
+        return;
+    }
+    if std::env::args().any(|a| a == "--list-devices") {
+        for d in devices::debug_list() {
+            println!("{d:?}");
+        }
+        return;
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-taskbar").nth(1) {
+        return render_taskbar(dir.into());
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-mic").nth(1) {
+        return render_mic(dir.into());
+    }
     if let Some(dir) = std::env::args().skip_while(|a| a != "--render-settings").nth(1) {
         return render_settings(std::path::PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-devart").nth(1) {
+        return render_devart(std::path::PathBuf::from(dir));
     }
     if let Some(dir) = std::env::args().skip_while(|a| a != "--bench-veil").nth(1) {
         let base = std::env::args().skip_while(|a| a != "--bench-veil").nth(2);
@@ -1727,13 +2679,23 @@ fn main() {
     if std::env::args().any(|a| a == "--audio-relay-test") {
         return audio::relay_test();
     }
+    let args: Vec<String> = std::env::args().collect();
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    if std::env::var_os("AOBS_HOOK_INJECTED").is_some() {
+        mediakeys::TAKE_INJECTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if relaunch_outside_package() {
+        return;
+    }
     let Some(_instance) = single_instance() else {
         // Already running (e.g. the desktop shortcut): bring its window up.
+        applog::line(&format!("second launch ({exe} {}): asked the running one to open", args[1..].join(" ")));
         ui::ipc::ask_running_to_open();
         return;
     };
     autostart::repair();
-    let mut cfg = config::load();
+    let (mut cfg, from) = config::load_from();
+    applog::line(&format!("start: {exe} {} (pid {}); settings from {from}", args[1..].join(" "), std::process::id()));
     if !config::path().exists() {
         config::save(&cfg);
     }
@@ -1764,6 +2726,10 @@ fn main() {
         }));
     }
     config::set_perf(cfg.performance);
+    // The mic effect follows aobs' heartbeat: without it the mic is untouched.
+    micfx::start_heartbeat();
+    micfx::push(&cfg.mic);
+    micfx::refresh(cfg.mic.device.clone());
     let mut app = App::new(proxy, cfg, cli_targets, force_always);
     event_loop.run_app(&mut app).expect("run");
 }

@@ -21,6 +21,13 @@ use crate::ui::window::{self, Ev, Spec, UiWindow};
 use crate::ui::{TickResult, UiAction, UiState};
 use crate::win::{self, Hwnd};
 
+#[path = "settings_devices.rs"]
+mod devpage;
+#[path = "settings_mic.rs"]
+mod micpage;
+#[path = "settings_taskbar.rs"]
+mod tbpage;
+
 const M: f32 = 30.0; // shadow margin
 const CW: f32 = 440.0;
 const RAD: f32 = 26.0;
@@ -112,6 +119,12 @@ enum Hit {
     /// The pin sheet: pin / cancel.
     SheetOk,
     SheetCancel,
+    /// The "Devices" page and its picker.
+    Dev(devpage::DevHit),
+    /// The "Microphone" page.
+    Mic(micpage::MicHit),
+    /// The "Таскбар" page and the pages over it.
+    Tb(tbpage::TbHit),
 }
 
 struct Row {
@@ -206,6 +219,15 @@ pub struct Settings {
     sheet_new: bool,
     /// Actions found outside the event loop (paths of pinned apps).
     pending: Vec<UiAction>,
+    /// The "Девайсы" page (sub page 4).
+    dev: devpage::DevUi,
+    /// The "Микрофон" page (sub page 5).
+    mic: micpage::MicUi,
+    /// The "Таскбар" page (sub page 6).
+    tb: tbpage::TbUi,
+    /// The card widens for that page (0 narrow … 1 wide) to `wide_w`.
+    wide: Anim,
+    wide_w: f32,
 }
 
 fn palette_index(name: &str) -> usize {
@@ -220,7 +242,10 @@ impl Settings {
         let wk = mon.work;
         let avail = wk.h as f32 / s - 2.0 * M - 24.0;
         let ch = avail.clamp(420.0, 700.0);
-        let (w, h) = (((CW + 2.0 * M) * s) as i32, ((ch + 2.0 * M) * s) as i32);
+        // Wide enough for the "Девайсы" page; the card is drawn narrow in
+        // the middle and only grows there (the rest is click-through).
+        let wide_w = devpage::WIDE.min(wk.w as f32 / s - 2.0 * M - 24.0).max(CW);
+        let (w, h) = (((wide_w + 2.0 * M) * s) as i32, ((ch + 2.0 * M) * s) as i32);
         let rect = win::Rect { x: wk.x + (wk.w - w) / 2, y: wk.y + (wk.h - h) / 2, w, h };
         let win = UiWindow::new(
             g,
@@ -288,6 +313,11 @@ impl Settings {
             sheet_t: Anim::new(0.0, 0.32, 0.9),
             sheet_new: false,
             pending: Vec::new(),
+            dev: devpage::DevUi::new(state),
+            mic: micpage::MicUi::new(state),
+            tb: tbpage::TbUi::new(state),
+            wide: Anim::new(0.0, 0.42, 0.9),
+            wide_w,
         };
         st.place_pins(true);
         // The veil shader compiles once per process; off this thread, and
@@ -353,6 +383,8 @@ impl Settings {
     fn close(&mut self) {
         if !self.closing {
             self.closing = true;
+            self.dev.set_capture(devpage::Capture::Off);
+            self.tb.reset(); // the taskbar back to what the windows say
             self.show = Anim::new(self.show.v, 0.17, 1.0);
             self.show.set(0.0);
             self.win.set_click_through(true);
@@ -510,7 +542,8 @@ impl Settings {
     }
 
     fn viewport(&self) -> R {
-        R::new(M, M + HEADER, CW, self.ch - HEADER)
+        let c = self.card();
+        R::new(c.x, M + HEADER, c.w, self.ch - HEADER)
     }
 
     fn max_scroll(&self) -> f32 {
@@ -525,6 +558,20 @@ impl Settings {
                 continue;
             }
             match ev {
+                Ev::Move(x, y) if self.mic.drag.is_some() => {
+                    self.ix.on_move(x, y);
+                    if let Some(a) = self.mic.drag_to(x) {
+                        r.actions.push(a);
+                    }
+                    self.dirty = true;
+                }
+                Ev::Move(x, y) if self.tb.drag.is_some() => {
+                    self.ix.on_move(x, y);
+                    if let Some(a) = self.tb.drag_to(x, y) {
+                        r.actions.push(a);
+                    }
+                    self.dirty = true;
+                }
                 Ev::Move(x, y) if self.drag.is_none() => self.ix.on_move(x, y),
                 Ev::Leave => self.ix.on_leave(),
                 Ev::Move(x, y) => {
@@ -552,6 +599,18 @@ impl Settings {
                         self.win.begin_drag();
                         self.win.refresh_rect();
                     }
+                    Some(Hit::Mic(h)) => {
+                        if let Some(a) = self.mic.start_drag(h, x, state) {
+                            r.actions.push(a);
+                            self.dirty = true;
+                        }
+                    }
+                    Some(Hit::Tb(h)) => {
+                        if let Some(a) = self.tb.start_drag(h, x, y, state) {
+                            r.actions.push(a);
+                            self.dirty = true;
+                        }
+                    }
                     Some(Hit::Edit(EditHit::Row(p))) => {
                         let l = self.edit_layout;
                         let top = l.top + l.row * self.pin_pos.get(&p).map_or(0.0, |a| a.v);
@@ -560,6 +619,20 @@ impl Settings {
                     }
                     _ => {}
                 },
+                Ev::Up(x, y) if self.mic.drag.is_some() => {
+                    self.ix.on_up(x, y);
+                    if let Some(a) = self.mic.end_drag() {
+                        r.actions.push(a);
+                    }
+                    self.dirty = true;
+                }
+                Ev::Up(x, y) if self.tb.drag.is_some() => {
+                    self.ix.on_up(x, y);
+                    if let Some(a) = self.tb.end_drag() {
+                        r.actions.push(a);
+                    }
+                    self.dirty = true;
+                }
                 Ev::Up(x, y) if self.drag.is_some() => {
                     let (p, grab, my) = self.drag.take().unwrap();
                     self.ix.on_up(x, y);
@@ -609,6 +682,68 @@ impl Settings {
                     Some(Hit::SheetCancel) => {
                         self.sheet_t.set(0.0);
                         self.ix.on_leave();
+                    }
+                    Some(Hit::Dev(devpage::DevHit::Open)) => {
+                        self.sub = 4;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                    }
+                    // "Значок и название": the profile's menu, by the row.
+                    Some(Hit::Dev(devpage::DevHit::Icon)) => {
+                        r.actions.extend(self.dev.open_menu(state.profile_now, (x - 120.0, y), state));
+                        self.dirty = true;
+                    }
+                    Some(Hit::Dev(h)) => {
+                        if matches!(h, devpage::DevHit::Nav(_)) {
+                            self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        }
+                        if let Some(a) = self.dev.on_click(h, state, &self.rows) {
+                            r.actions.push(a);
+                        }
+                        // "Запустить программу…": which one.
+                        if let Some(from) = self.dev.ask_file.take() {
+                            if let Some(path) = crate::actions::pick_file(win::h(self.win.hwnd)) {
+                                r.actions.extend(self.dev.file_chosen(from, path, state));
+                            }
+                        }
+                        if let Some(id) = self.dev.preview.take() {
+                            r.actions.push(UiAction::PreviewIndicate(id));
+                        }
+                        // Apps to bind: keep the list fresh while it's open.
+                        if self.dev.pick == Some(devpage::Pick::Apps) {
+                            self.start_scan(state);
+                        }
+                        self.dirty = true;
+                    }
+                    Some(Hit::Mic(micpage::MicHit::Open)) => {
+                        self.sub = 5;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                        crate::micfx::refresh(state.mic.device.clone());
+                    }
+                    Some(Hit::Mic(h)) => {
+                        r.actions.extend(self.mic.on_click(h, state));
+                        self.dirty = true;
+                    }
+                    Some(Hit::Tb(tbpage::TbHit::Open)) => {
+                        self.sub = 6;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.tb.stack.clear();
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                    }
+                    Some(Hit::Tb(h)) => {
+                        let before = self.tb.top();
+                        r.actions.extend(self.tb.on_click(h, state, &self.rows));
+                        if self.tb.top() != before {
+                            self.ix.on_leave();
+                            if matches!(self.tb.top(), Some(tbpage::TbView::Pick(_) | tbpage::TbView::Ignore)) {
+                                self.start_scan(state);
+                            }
+                        }
+                        self.dirty = true;
                     }
                     Some(Hit::Tray) => {
                         self.sub = 3;
@@ -703,12 +838,18 @@ impl Settings {
                         }
                     }
                     Some(Hit::Back) => {
-                        if self.outs.to > 0.5 {
+                        if self.dev.pick_live() {
+                            self.dev.close_pick();
+                        } else if self.outs.to > 0.5 {
                             self.outs.set(0.0);
                         } else if self.howto.to > 0.5 {
                             self.howto.set(0.0);
+                        } else if self.sub == 6 && self.tb.top_live() {
+                            self.tb.pop();
                         } else {
                             self.page.set(0.0);
+                            self.tb.reset();
+                            self.dev.set_capture(devpage::Capture::Off);
                         }
                         self.ix.on_leave();
                     }
@@ -750,8 +891,38 @@ impl Settings {
                     }
                     _ => {}
                 },
-                Ev::Wheel(_) if self.sheet_open() => {}
-                Ev::Wheel(d) if self.page.to > 0.5 && (self.sub == 2 || self.sub == 3) => {
+                Ev::Wheel(_) if self.sheet_open() || self.dev.menu_live() || self.dev.alert_live() => {}
+                // Right click on a profile: its menu (name, look, key).
+                Ev::RDown(x, y) if self.page.to > 0.5 && self.sub == 4 && !self.sheet_open() => {
+                    match self.ix.at((x, y)) {
+                        Some(Hit::Dev(devpage::DevHit::Profile(i))) if !self.dev.pick_live() || self.dev.menu_live() => {
+                            r.actions.extend(self.dev.open_menu(i as usize, (x, y), state));
+                        }
+                        _ if self.dev.menu_live() => r.actions.extend(self.dev.close_menu(state)),
+                        _ => {}
+                    }
+                    self.dirty = true;
+                }
+                // A side / middle mouse button for the profile's key.
+                Ev::MouseKey(vk) if matches!(self.dev.capture, devpage::Capture::ProfileKey(_)) => {
+                    self.dev.on_key(vk, state, &mut r.actions);
+                    self.dirty = true;
+                }
+                Ev::Wheel(d) if self.page.to > 0.5 && self.sub == 4 && self.dev.pick_live() => {
+                    let h = self.viewport().h;
+                    self.dev.scroll_pick(d, h);
+                    if let Some(m) = self.ix.mouse {
+                        self.ix.on_move(m.0, m.1);
+                    }
+                }
+                Ev::Wheel(d) if self.page.to > 0.5 && self.sub == 6 && self.tb.top_live() => {
+                    let h = self.viewport().h;
+                    self.tb.scroll_top(d, h);
+                    if let Some(m) = self.ix.mouse {
+                        self.ix.on_move(m.0, m.1);
+                    }
+                }
+                Ev::Wheel(d) if self.page.to > 0.5 && (2..=6).contains(&self.sub) => {
                     let max = (self.sub_content_h - self.viewport().h).max(0.0);
                     let to = (self.sub_scroll.to - d * 90.0).clamp(0.0, max);
                     self.sub_scroll.set(to);
@@ -770,12 +941,65 @@ impl Settings {
                         self.ix.on_move(m.0, m.1);
                     }
                 }
+                // Gone to another window while reading a key: the hook would
+                // stay off for every key meanwhile.
+                Ev::Deactivated if matches!(self.dev.capture, devpage::Capture::ProfileKey(_) | devpage::Capture::From | devpage::Capture::To(_) | devpage::Capture::Combo(_)) => {
+                    self.dev.set_capture(devpage::Capture::Off);
+                    self.dirty = true;
+                }
+                // A key being read for a remap (Esc cancels it).
+                Ev::Key(vk) if self.dev.capture != devpage::Capture::Off => {
+                    self.dev.on_key(vk, state, &mut r.actions);
+                    self.dirty = true;
+                }
+                // Typing a site / text for a key; recording a macro.
+                Ev::Char(c) if matches!(self.dev.capture, devpage::Capture::Text(..)) => {
+                    self.dev.text_char(c);
+                    self.dirty = true;
+                }
+                Ev::KeyUp(vk) if matches!(self.dev.capture, devpage::Capture::Macro(_)) => {
+                    self.dev.rec_key(vk, true);
+                    self.dirty = true;
+                }
+                // The bell's card: the level typed, Enter saves.
+                Ev::Key(vk) if self.dev.alert_live() => {
+                    self.dev.alert_key(vk, state, &mut r.actions);
+                    self.dirty = true;
+                }
+                Ev::Char(c) if self.dev.alert_live() => {
+                    self.dev.alert_char(c);
+                    self.dirty = true;
+                }
+                // Typing the profile's name in its menu.
+                Ev::Key(vk) if self.dev.menu_live() => {
+                    self.dev.menu_key(vk, state, &mut r.actions);
+                    self.dirty = true;
+                }
+                Ev::Char(c) if self.dev.menu_live() && self.dev.capture == devpage::Capture::Off => {
+                    self.dev.menu_char(c);
+                    self.dirty = true;
+                }
+                Ev::Close if self.dev.menu_live() => {
+                    r.actions.extend(self.dev.close_menu(state));
+                    self.close();
+                }
                 // Esc closes the dialog first, then inner pages.
+                // Windows doesn't run aobs's key hook while its own window is
+                // in front: a bound key / button / knob press is done here.
+                Ev::Key(vk) if crate::mediakeys::own_key(vk, true) => self.dirty = true,
+                Ev::KeyUp(vk) if crate::mediakeys::own_key(vk, false) => {}
+                Ev::MouseKey(vk) if self.dev.capture == devpage::Capture::Off && crate::mediakeys::own_key(vk, true) => {}
                 Ev::Key(0x1B) if self.sheet_open() => self.sheet_t.set(0.0),
+                Ev::Key(0x1B) if self.dev.pick_live() => self.dev.close_pick(),
                 Ev::Key(0x1B) if self.ask.to > 0.5 => self.ask.set(0.0),
                 Ev::Key(0x1B) if self.outs.to > 0.5 => self.outs.set(0.0),
                 Ev::Key(0x1B) if self.howto.to > 0.5 => self.howto.set(0.0),
-                Ev::Key(0x1B) if self.page.to > 0.5 => self.page.set(0.0),
+                Ev::Key(0x1B) if self.page.to > 0.5 && self.sub == 6 && self.tb.top_live() => self.tb.pop(),
+                Ev::Key(0x1B) if self.page.to > 0.5 => {
+                    self.page.set(0.0);
+                    self.tb.reset();
+                    self.dev.set_capture(devpage::Capture::Off);
+                }
                 Ev::Key(0x1B) | Ev::Close => self.close(),
                 Ev::Dpi(s) => {
                     self.win.refresh_rect();
@@ -794,7 +1018,7 @@ impl Settings {
             self.win.refresh_rect();
             let inside = self.card().contains(self.win.cursor_local());
             self.win.set_click_through(!inside);
-            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel))
+            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel | Hit::Dev(_) | Hit::Mic(_) | Hit::Tb(_)))
                 || (self.ix.hover == Some(Hit::Audio) && state.cable == Some(true))
                 || (matches!(self.ix.hover, Some(Hit::Cursor | Hit::CursorEdge | Hit::AlignOpen)) && state.monitors.len() >= 2)
                 || (self.ix.hover == Some(Hit::Remove) && !state.removing);
@@ -928,8 +1152,24 @@ impl Settings {
             moving |= a.step(dt);
         }
         moving |= self.sub_scroll.step(dt);
+        moving |= self.mic.step(dt, state, &self.ix);
+        let tb_open = self.page.to > 0.5 && self.sub == 6 && !self.closing;
+        moving |= self.tb.step(dt, state, &self.ix, tb_open);
+        r.actions.append(&mut self.tb.out);
         moving |= self.howto.step(dt);
         moving |= self.outs.step(dt);
+        self.wide.set_bool(self.sub == 4 && self.page.to > 0.5);
+        moving |= self.wide.step(dt);
+        let shown = self.sub == 4 && self.page.v > 0.01 && !self.closing;
+        moving |= self.dev.step(dt, state, &self.ix, shown);
+        if let Some(a) = self.dev.take_headset(state) {
+            r.actions.push(a);
+            self.dirty = true;
+        }
+        if let Some(a) = self.dev.take_knob(state) {
+            r.actions.push(a);
+            self.dirty = true;
+        }
         // The highlight in the Teams mock-up breathes while it's on screen.
         if self.howto.v > 0.01 && !self.closing {
             self.howto_t += dt;
@@ -951,13 +1191,54 @@ impl Settings {
     }
 
     fn card(&self) -> R {
-        R::new(M, M, CW, self.ch)
+        let w = lerp(CW, self.wide_w, self.wide.v);
+        R::new(M + (self.wide_w - w) * 0.5, M, w, self.ch)
     }
 
     /// Debug (`--render-settings`): jump to a page without animation.
     pub fn debug_page(&mut self, demo: bool) {
         self.sub = 1;
         self.page = Anim::new(if demo { 1.0 } else { 0.0 }, 0.36, 0.9);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "Микрофон" page without animation, scrolled to `y`.
+    pub fn debug_mic(&mut self, y: f32) {
+        self.sub = 5;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(y, 0.3, 1.0);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "Таскбар" page without animation, scrolled to
+    /// `y`, with layers over it: "edit:<i>", "rule:<i>:<k>", "pick:<i>",
+    /// "ignore" (comma separated).
+    pub fn debug_taskbar(&mut self, y: f32, over: &str) {
+        self.sub = 6;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(y, 0.3, 1.0);
+        self.tb.stack.clear();
+        for part in over.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let n: Vec<u16> = part.split(':').skip(1).filter_map(|v| v.parse().ok()).collect();
+            let view = match part.split(':').next().unwrap_or("") {
+                "edit" => tbpage::TbView::Edit(n.first().copied().unwrap_or(0) as u8, None),
+                "rule" => tbpage::TbView::Edit(n.first().copied().unwrap_or(0) as u8, n.get(1).copied()),
+                "pick" => tbpage::TbView::Pick(n.first().copied().unwrap_or(1) as u8),
+                _ => tbpage::TbView::Ignore,
+            };
+            self.tb.push(view);
+            if let Some(l) = self.tb.stack.last_mut() {
+                l.t = Anim::new(1.0, 0.36, 0.9);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Debug: scroll the top layer of the taskbar page.
+    pub fn debug_tb_scroll(&mut self, y: f32) {
+        if let Some(l) = self.tb.stack.last_mut() {
+            l.scroll = Anim::new(y, 0.3, 1.0);
+        }
         self.dirty = true;
     }
 
@@ -1007,6 +1288,116 @@ impl Settings {
             self.pin_pos.insert(p, Anim::new((self.draft.len() - 1) as f32, 0.3, 0.86));
         }
         self.place_pins(false);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "Девайсы" page without animation, scrolled to `y`,
+    /// on a device ("kb", "mouse", "headset", "#profiles") and tab, with a
+    /// picker over it ("turn", "apps", "icon", "bind:<vk>") or a key being
+    /// read ("capture", "combo:<vk>").
+    /// Debug: the picker scrolled to its end.
+    pub fn debug_pick_end(&mut self) {
+        let h = self.viewport().h;
+        self.dev.scroll_pick(-100_000.0, h);
+    }
+
+    pub fn debug_devices(&mut self, state: &UiState, y: f32, nav: &str, tab: u8, over: &str) {
+        self.sub = 4;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.wide = Anim::new(1.0, 0.42, 0.9);
+        self.sub_scroll = Anim::new(y, 0.3, 1.0);
+        self.dev.choose(state, nav);
+        let kind = match nav {
+            "mouse" => crate::devices::Kind::Mouse,
+            _ => crate::devices::Kind::Keyboard,
+        };
+        self.dev.set_tab(kind, tab);
+        self.dev.t = 1.7;
+        let pick = match over {
+            "turn" => Some(devpage::Pick::Turn),
+            "apps" => Some(devpage::Pick::Apps),
+            "icon" => Some(devpage::Pick::Icon),
+            o => o
+                .strip_prefix("bind:")
+                .or_else(|| o.strip_prefix("combo:"))
+                .and_then(|v| u32::from_str_radix(v, 16).ok())
+                .map(devpage::Pick::Bind),
+        };
+        if let Some(p) = pick {
+            self.dev.open_pick(p);
+            self.dev.pick_t = Anim::new(1.0, 0.36, 0.9);
+        }
+        // Reading the key that goes round the profiles; one taken already.
+        if over == "nextcap" || over == "nextclash" {
+            self.dev.set_capture(devpage::Capture::ProfileKey(devpage::NEXT_KEY));
+            if over == "nextclash" {
+                self.dev.clash = Some((0x21, "Листает страницы".into()));
+            }
+        }
+        if over == "indicate" {
+            self.dev.open_pick(devpage::Pick::Indicate);
+            self.dev.pick_t = Anim::new(1.0, 0.36, 0.9);
+        }
+        // The profile menu: open over a profile pill / tile, reading a key
+        // for it, or a name being typed.
+        for (pre, mode) in [("menu:", 0), ("menucap:", 1), ("menutype:", 2)] {
+            if let Some(i) = over.strip_prefix(pre).and_then(|v| v.parse::<usize>().ok()) {
+                let c = self.card();
+                let at = if nav == "#profiles" { (devpage::detail_x(c) + 120.0 + 240.0 * i as f32, self.viewport().y + 160.0) } else { (devpage::detail_x(c) + 60.0 + 120.0 * i as f32, self.viewport().y + 40.0) };
+                self.dev.open_menu(i, at, state);
+                self.dev.menu_t = Anim::new(1.0, 0.3, 0.82);
+                if mode == 1 {
+                    self.dev.set_capture(devpage::Capture::ProfileKey(i as u8));
+                }
+                if mode == 2 {
+                    for c in "Шутеры".chars() {
+                        self.dev.menu_char(c);
+                    }
+                }
+            }
+        }
+        if over == "capture" {
+            self.dev.capture = devpage::Capture::To(0x7C);
+        }
+        // The picker's end (actions, macros): recording one, typing an address.
+        for pre in ["bindend:", "macrorec:", "texttype:"] {
+            if let Some(v) = over.strip_prefix(pre).and_then(|v| u32::from_str_radix(v, 16).ok()) {
+                self.dev.open_pick(devpage::Pick::Bind(v));
+                self.dev.pick_t = Anim::new(1.0, 0.36, 0.9);
+                if pre == "macrorec:" {
+                    self.dev.capture = devpage::Capture::Macro(v);
+                    for (vk, up) in [(0x11, false), (0x56, false), (0x56, true), (0x11, true), (0x0D, false), (0x0D, true)] {
+                        self.dev.rec_key(vk, up);
+                    }
+                }
+                if pre == "texttype:" {
+                    self.dev.capture = devpage::Capture::Text(v, true);
+                    self.dev.text = "github.com/notifications".into();
+                }
+            }
+        }
+        // The bell's card, as opened / with a level typed.
+        if over == "bell" || over == "belltype" {
+            self.dev.open_alert(state);
+            self.dev.alert_t = Anim::new(1.0, 0.3, 0.82);
+            if over == "belltype" {
+                self.dev.alert_char('1');
+                self.dev.alert_char('5');
+            }
+        }
+        if over == "hsrec" {
+            self.dev.capture = devpage::Capture::Headset;
+        }
+        if let Some(v) = over.strip_prefix("combo:").and_then(|v| u32::from_str_radix(v, 16).ok()) {
+            self.dev.capture = devpage::Capture::Combo(v);
+        }
+        self.dirty = true;
+    }
+
+    /// Debug: freeze the page slide and the card's widening part way.
+    pub fn debug_midway(&mut self, t: f32) {
+        self.page = Anim::new(t, 0.36, 0.9);
+        self.wide = Anim::new(t, 0.42, 0.9);
         self.dirty = true;
     }
 
@@ -1081,7 +1472,12 @@ impl Settings {
         let show = self.show.v;
         let alpha = show.clamp(0.0, 1.0);
         let scale = lerp(0.97, 1.0, show);
-        let scroll = self.scroll.v;
+        // Scroll offsets land on whole device pixels: Direct2D snaps text
+        // to the pixel grid, shapes and images it doesn't, so a fractional
+        // offset makes text twitch against its rows while scrolling.
+        let dev_px = self.win.scale;
+        let snap = move |v: f32| (v * dev_px).round() / dev_px;
+        let scroll = snap(self.scroll.v);
         let master = self.master.v;
         let seg = self.seg.v;
         let alttab = self.alttab.v;
@@ -1100,7 +1496,7 @@ impl Settings {
         let ask = self.ask.v.clamp(0.0, 1.0);
         let ask_live = self.ask.to > 0.5;
         let ask_name = self.ask_primary.and_then(|i| state.monitors.get(i)).map(|m| m.name.clone()).unwrap_or_default();
-        let sub_scroll = self.sub_scroll.v;
+        let sub_scroll = snap(self.sub_scroll.v);
         let mut sub_content_h = self.sub_content_h;
         let installing = state.audio == Some(AudioStatus::Installing);
         let page = self.page.v.clamp(0.0, 1.0);
@@ -1110,7 +1506,19 @@ impl Settings {
         let outs = self.outs.v.clamp(0.0, 1.0);
         let outs_live = self.outs.to > 0.5;
         let how_live = self.howto.to > 0.5 && !outs_live;
-        let sub_live = self.page.to > 0.5 && !how_live && !outs_live && !self.sheet_open();
+        let pick_live = self.dev.pick_live() && self.sub == 4 && !self.sheet_open();
+        let sub_live = self.page.to > 0.5 && !how_live && !outs_live && !self.sheet_open() && !pick_live;
+        let dev = &self.dev;
+        let mic = &self.mic;
+        let mut mic_layout = self.mic.layout;
+        let tb = &self.tb;
+        let mut tb_layout = self.tb.layout;
+        let mut tb_heights: Vec<f32> = self.tb.stack.iter().map(|l| l.content_h).collect();
+        let tb_titles = self.tb.titles(state, &self.rows);
+        let tb_first = self.tb.stack.first().map_or(0.0, |l| l.t.c01());
+        let tb_top_i = self.tb.stack.iter().rposition(|l| l.t.to > 0.5);
+        let pick = dev.pick_t.v.clamp(0.0, 1.0);
+        let mut pick_h = dev.pick_h;
         let main_live = self.page.to < 0.5 && !self.sheet_open();
         let choices = out_choices(state);
         let (out_sub, out_warn) = out_summary(state);
@@ -1143,6 +1551,13 @@ impl Settings {
         vals.insert(Pin::Audio, self.audio.v);
         vals.insert(Pin::Cursor, self.cursor_sw.v);
         vals.insert(Pin::Edge, self.edge_sw.v);
+        vals.insert(Pin::AutoProfile, self.dev.auto_sw.v);
+        vals.insert(Pin::MicFx, self.mic.on.v);
+        vals.insert(Pin::Taskbar, self.tb.on.v);
+        vals.insert(Pin::Denoise, self.mic.dn.v);
+        vals.insert(Pin::Glitch, self.mic.glitch.v);
+        vals.insert(Pin::Listen, self.mic.listen.v);
+        vals.insert(Pin::Pitch, ramp(self.mic.pitch.v.abs(), 0.0, 0.5));
         for p in draft.iter().copied() {
             match p {
                 Pin::App(sym) => {
@@ -1198,7 +1613,7 @@ impl Settings {
             // ---------------- scrolling content
             cv.clip(vp);
             cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, -page * CW * 0.3, 0.0));
-            let x = card.x + PAD;
+            let x = card.cx() - CW * 0.5 + PAD;
             let w = CW - 2.0 * PAD;
             let mut y = vp.y - scroll + 4.0;
 
@@ -1339,11 +1754,22 @@ impl Settings {
             cv.para(note, R::new(x + 12.0, y, w - 24.0, nh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             y += nh + 26.0;
 
-            // "Demo features" and "Several monitors": rows that open their
-            // own pages, one group.
-            let more = R::new(x, y, w, ROW * 3.0);
+            // "Devices", "Several monitors" and "Demo features": rows that
+            // open their own pages, one group, then "Start with Windows".
+            let more = R::new(x, y, w, ROW * 6.0);
             cv.fill_rrect(more, 16.0, theme::CELL);
-            let dr = R::new(x, y, w, ROW);
+            // Keyboards, mice, profiles.
+            devpage::main_row(cv, ix, state, more, R::new(x, y, w, ROW), vp, main_live);
+            // Noise suppression, voice, bad connection.
+            let micr = R::new(x, y + ROW, w, ROW);
+            row_sep(cv, micr);
+            micpage::main_row(cv, ix, state, more, micr, vp, main_live);
+            // The taskbar's look.
+            let tbr = R::new(x, y + ROW * 2.0, w, ROW);
+            row_sep(cv, tbr);
+            tbpage::main_row(cv, ix, state, more, tbr, vp, main_live);
+            let dr = R::new(x, y + ROW * 4.0, w, ROW);
+            row_sep(cv, dr);
             let (hv, pv) = (ix.hover_v(Hit::Demo), ix.press_v(Hit::Demo).max(0.0));
             if hv + pv > 0.001 {
                 cv.push_layer(1.0, Some((more, 16.0)));
@@ -1362,7 +1788,7 @@ impl Settings {
             cv.text(demo_sub, R::new(tx, dr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             draw_chevron(cv, dr.right() - 24.0, dr.cy(), theme::TEXT3);
             ix.hit(dr.intersect(&vp), Hit::Demo);
-            let mr = R::new(x, y + ROW, w, ROW);
+            let mr = R::new(x, y + ROW * 3.0, w, ROW);
             row_sep(cv, mr);
             let (hv, pv) = (ix.hover_v(Hit::Monitors), ix.press_v(Hit::Monitors).max(0.0));
             if hv + pv > 0.001 {
@@ -1378,7 +1804,7 @@ impl Settings {
             draw_chevron(cv, mr.right() - 24.0, mr.cy(), theme::TEXT3);
             ix.hit(mr.intersect(&vp), Hit::Monitors);
             // Start with Windows.
-            let sr = R::new(x, y + ROW * 2.0, w, ROW);
+            let sr = R::new(x, y + ROW * 5.0, w, ROW);
             row_sep(cv, sr);
             let (hv, pv) = (ix.hover_v(Hit::Autostart), ix.press_v(Hit::Autostart).max(0.0));
             if hv + pv > 0.001 {
@@ -1394,7 +1820,7 @@ impl Settings {
             draw_switch(cv, sr.right() - SWITCH_W - 16.0, sr.cy(), autostart, pv, false);
             ix.hit(sr.intersect(&vp), Hit::Autostart);
             pin_btn(cv, ix, sr, Hit::Autostart, Pin::Autostart, state, vp, main_live);
-            y += ROW * 3.0 + 26.0;
+            y += ROW * 6.0 + 26.0;
 
             // Apps.
             let right = if chosen > 0 {
@@ -1499,9 +1925,9 @@ impl Settings {
 
             // ---------------- "Several monitors" page
             if page > 0.001 && sub_page == 2 {
-                let dx = (1.0 - page) * CW;
+                let dx = (1.0 - page) * card.w;
                 cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
-                cv.fill_rect(R::new(card.x, vp.y, CW, vp.h), theme::BG);
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
                 if sub_live {
                     ix.hit(vp, Hit::Card);
                 }
@@ -1510,11 +1936,87 @@ impl Settings {
                 cv.pop_transform();
             }
 
+            // ---------------- "Микрофон" page
+            if page > 0.001 && sub_page == 5 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let (end, l) = micpage::page(cv, ix, mic, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
+                mic_layout = l;
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+            }
+
+            // ---------------- "Таскбар" page and the pages over it
+            if page > 0.001 && sub_page == 6 {
+                let dx = (1.0 - page) * card.w - tb_first * CW * 0.3;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                let live = sub_live && tb_top_i.is_none();
+                if live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let end = tbpage::page(cv, ix, tb, state, x, vp.y + 4.0 - sub_scroll, w, vp, live);
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+                for (k, l) in tb.stack.iter().enumerate() {
+                    let t = l.t.c01();
+                    if t < 0.001 {
+                        continue;
+                    }
+                    let next = tb.stack.get(k + 1).map_or(0.0, |n| n.t.c01());
+                    let dx = (1.0 - t) * card.w + (1.0 - page) * card.w - next * CW * 0.3;
+                    cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                    cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                    let live = sub_live && tb_top_i == Some(k);
+                    if live {
+                        ix.hit(vp, Hit::Card);
+                    }
+                    let ls = snap(l.scroll.v);
+                    let (end, lay) = tbpage::layer(cv, ix, tb, l.view, state, rows, x, vp.y + 4.0 - ls, w, vp, live);
+                    tb_heights[k] = end + ls - vp.y + 24.0;
+                    if live {
+                        tb_layout = lay;
+                    }
+                    cv.pop_transform();
+                }
+            }
+
+            // ---------------- "Девайсы" page (and its picker over the right side)
+            if page > 0.001 && sub_page == 4 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live || pick_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let h = devpage::page(cv, ix, dev, state, card, vp, sub_scroll, sub_live);
+                sub_content_h = h + 24.0;
+                if pick > 0.001 {
+                    let px = devpage::detail_x(card);
+                    let area = R::new(px - 8.0, vp.y, card.right() - px + 8.0, vp.h);
+                    let dx = (1.0 - pick) * (area.w + 16.0);
+                    cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                    cv.fill_rect(R::new(area.x - 8.0, area.y, area.w + 8.0, area.h), theme::BG);
+                    cv.fill_rect(R::new(area.x - 8.0, area.y + 8.0, 0.75, area.h - 16.0), gfx::with_a(theme::SEP, pick));
+                    let ps = snap(dev.pick_scroll.v);
+                    let end = devpage::picker(cv, ix, dev, state, rows, px, vp.y + 4.0 - ps, card.right() - PAD - px, vp, pick_live);
+                    pick_h = end + ps - vp.y + 24.0;
+                    cv.pop_transform();
+                }
+                devpage::profile_menu(cv, ix, dev, state, card, vp);
+                devpage::alert_card(cv, ix, dev, state, card);
+                cv.pop_transform();
+            }
+
             // ---------------- "Tray menu" page: the pins manager
             if page > 0.001 && sub_page == 3 {
-                let dx = (1.0 - page) * CW;
+                let dx = (1.0 - page) * card.w;
                 cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
-                cv.fill_rect(R::new(card.x, vp.y, CW, vp.h), theme::BG);
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
                 if sub_live {
                     ix.hit(vp, Hit::Card);
                 }
@@ -1529,10 +2031,10 @@ impl Settings {
             // ---------------- "Demo features" page
             if page > 0.001 && sub_page == 1 {
                 // Slides in from the right; slides a little left under the how-to.
-                let dx = (1.0 - page) * CW - howto.max(outs) * CW * 0.3;
+                let dx = (1.0 - page) * card.w - howto.max(outs) * CW * 0.3;
                 // Opaque, so the main page underneath doesn't show through.
                 cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
-                cv.fill_rect(R::new(card.x, vp.y, CW, vp.h), theme::BG);
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
                 if sub_live {
                     ix.hit(vp, Hit::Card); // swallow clicks meant for the page below
                 }
@@ -1684,9 +2186,9 @@ impl Settings {
 
             // ---------------- "Teams setup" how-to (over the demo page)
             if howto > 0.001 {
-                let dx = (1.0 - howto) * CW;
+                let dx = (1.0 - howto) * card.w;
                 cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
-                cv.fill_rect(R::new(card.x, vp.y, CW, vp.h), theme::BG);
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
                 if how_live {
                     ix.hit(vp, Hit::Card);
                 }
@@ -1721,9 +2223,9 @@ impl Settings {
 
             // ---------------- output picker (over the demo page)
             if outs > 0.001 {
-                let dx = (1.0 - outs) * CW;
+                let dx = (1.0 - outs) * card.w;
                 cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
-                cv.fill_rect(R::new(card.x, vp.y, CW, vp.h), theme::BG);
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
                 if outs_live {
                     ix.hit(vp, Hit::Card);
                 }
@@ -1795,7 +2297,7 @@ impl Settings {
             cv.unclip();
 
             // ---------------- header (fixed, frosts over content when scrolled)
-            let hdr = R::new(card.x, card.y, CW, HEADER);
+            let hdr = R::new(card.x, card.y, card.w, HEADER);
             let sc = ramp(scroll, 0.0, 24.0);
             let sc = sc * (1.0 - page);
             cv.fill_rect(hdr, gfx::with_a(theme::BG, 0.0 + 0.92 * sc));
@@ -1810,7 +2312,7 @@ impl Settings {
                 cv.text("aobs", R::new(logo.right() + 10.0, logo.y, 120.0, 28.0), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, 1.0 - small / (1.0 - page).max(0.001)), Align::Left);
                 cv.pop_layer();
             }
-            cv.text("Скрытие окон", R::new(card.x, card.y + 4.0 * (1.0 - small), CW, HEADER), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, small), Align::Center);
+            cv.text("Скрытие окон", R::new(card.x, card.y + 4.0 * (1.0 - small), card.w, HEADER), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, small), Align::Center);
             if page > 0.001 {
                 // "‹ Назад" in place of the logo.
                 let br = R::new(card.x + PAD - 6.0, card.y + 14.0, 96.0, 32.0);
@@ -1818,16 +2320,32 @@ impl Settings {
                 let bc = gfx::with_a(gfx::mix(theme::ACCENT, theme::TEXT, 0.25 * bh), page);
                 cv.polyline(&[(br.x + 14.0, br.cy() - 6.0), (br.x + 8.0, br.cy()), (br.x + 14.0, br.cy() + 6.0)], bc, 2.0);
                 cv.text("Назад", R::new(br.x + 20.0, br.y, 80.0, br.h), 15.0, Weight::Regular, bc, Align::Left);
-                if sub_live || how_live || outs_live {
+                if sub_live || how_live || outs_live || pick_live {
                     ix.hit(br, Hit::Back);
                 }
-                let hr = R::new(card.x, card.y, CW, HEADER);
+                let hr = R::new(card.x, card.y, card.w, HEADER);
                 let title = match sub_page {
                     2 => "Несколько мониторов",
                     3 => "Меню в трее",
+                    4 => "Девайсы",
+                    5 => "Микрофон",
+                    6 => "Таскбар",
                     _ => "Возможности демки",
                 };
-                cv.text(title, hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * (1.0 - howto.max(outs))), Align::Center);
+                let over = match sub_page {
+                    4 => pick,
+                    6 => tb_first,
+                    _ => howto.max(outs),
+                };
+                if sub_page == 6 {
+                    for (t, a) in &tb_titles {
+                        cv.text(t, hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * a), Align::Center);
+                    }
+                }
+                cv.text(title, hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * (1.0 - over)), Align::Center);
+                if sub_page == 4 && pick > 0.001 {
+                    cv.text(&dev.pick_title(), hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * pick), Align::Center);
+                }
                 cv.text("Настройка Teams", hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, howto * (1.0 - outs)), Align::Center);
                 cv.text("Звук Teams", hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, outs), Align::Center);
             }
@@ -1860,9 +2378,20 @@ impl Settings {
         });
         self.content_h = content_h;
         self.sub_content_h = sub_content_h;
+        self.dev.pick_h = pick_h;
         self.veil_cells = veil_cells;
         self.notch_cells = notch_cells;
         self.edit_layout = layout;
+        self.mic.layout = mic_layout;
+        self.tb.layout = tb_layout;
+        let vh = self.viewport().h;
+        for (l, h) in self.tb.stack.iter_mut().zip(tb_heights) {
+            l.content_h = h;
+            let max = (h - vh).max(0.0);
+            if l.scroll.to > max {
+                l.scroll = Anim::new(max, 0.3, 1.0);
+            }
+        }
         self.ix.end_frame();
         let max = self.max_scroll();
         if self.scroll.to > max {
@@ -1988,7 +2517,7 @@ fn primary_dialog(cv: &Canvas, ix: &mut Interact<Hit>, card: R, t: f32, live: bo
     let pad = 20.0;
     let tw = w - 2.0 * pad;
     let title = format!("Сделать «{name}» основным?");
-    let body = "Сюда переедут панель задач и новые окна. Экраны мигнут, окна могут сдвинуться.";
+    let body = "Сюда переедут таскбар и новые окна. Экраны мигнут, окна могут сдвинуться.";
     let (_, th) = cv.g.measure(&title, 17.0, Weight::Semibold, tw);
     let (_, bh) = cv.g.measure(body, 13.0, Weight::Regular, tw);
     let h = pad + 40.0 + 12.0 + th + 8.0 + bh + 20.0 + 40.0 + pad;
@@ -2273,7 +2802,7 @@ fn monitors_page(
         }
     }
     y += grp.h + 10.0;
-    let foot = "Тут панель задач и новые окна. Экраны мигнут.";
+    let foot = "Тут таскбар и новые окна. Экраны мигнут.";
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     y + fh + 4.0
@@ -2521,6 +3050,10 @@ fn tray_page(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
     if state.monitors.len() >= 2 {
         rest.extend(state.monitors.iter().map(|m| Pin::mon(&m.id)));
     }
+    // Charge of each device that reports one.
+    rest.extend(state.devices.iter().filter(|d| d.battery.is_some()).map(|d| Pin::bat(&d.id)));
+    // Mice that keep their settings in their own memory.
+    rest.extend(state.devices.iter().filter(|d| d.onboard).map(|d| Pin::mem(&d.id)));
     // Each row is as tall as the pin is absent from the menu: pinning one
     // collapses it here while it opens up there, and back.
     let slots: Vec<(Pin, f32)> = rest.iter().map(|p| (*p, 1.0 - ed.vis(*p))).filter(|(_, k)| *k > 0.002).collect();

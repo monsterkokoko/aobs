@@ -50,6 +50,15 @@ pub enum Ev {
     /// Wheel notches (positive = away from the user), can be fractional.
     Wheel(f32),
     Key(u32),
+    /// A key let go (recording a macro).
+    KeyUp(u32),
+    /// A typed character (text fields).
+    Char(char),
+    /// Right button pressed at logical (x, y).
+    RDown(f32, f32),
+    /// Middle or side mouse button pressed (its virtual-key code: 0x04,
+    /// 0x05, 0x06), for binding it.
+    MouseKey(u32),
     Deactivated,
     Close,
     Dpi(f32),
@@ -125,6 +134,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             push(hwnd, Ev::Up(x, y));
             LRESULT(0)
         }
+        WM_RBUTTONDOWN => {
+            let (x, y) = lp_xy(hwnd, lp);
+            push(hwnd, Ev::RDown(x, y));
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            push(hwnd, Ev::MouseKey(0x04));
+            LRESULT(0)
+        }
+        WM_XBUTTONDOWN => {
+            let vk = if (wp.0 >> 16) & 0xffff == 1 { 0x05 } else { 0x06 };
+            push(hwnd, Ev::MouseKey(vk));
+            LRESULT(1)
+        }
+        WM_CHAR => {
+            if let Some(c) = char::from_u32(wp.0 as u32).filter(|c| !c.is_control()) {
+                push(hwnd, Ev::Char(c));
+            }
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xffff) as i16 as f32 / WHEEL_DELTA as f32;
             push(hwnd, Ev::Wheel(d));
@@ -133,6 +162,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => {
             push(hwnd, Ev::Key(wp.0 as u32));
             LRESULT(0)
+        }
+        WM_KEYUP | WM_SYSKEYUP => {
+            push(hwnd, Ev::KeyUp(wp.0 as u32));
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        // Alt combos and F10 (a key being read for a remap).
+        WM_SYSKEYDOWN => {
+            push(hwnd, Ev::Key(wp.0 as u32));
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
