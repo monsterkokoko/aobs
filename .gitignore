@@ -3,3 +3,7 @@
 .vs/
 .vscode/
 .idea/
+
+# The AULA vendor installer, kept locally for reference only
+aula-f75-wired/*.zip
+aula-f75-wired/unpacked/
