@@ -1,0 +1,33 @@
+[package]
+name = "micfx"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "aobs microphone effect: a system-effect APO loaded by audiodg.exe"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+micfx-dsp = { path = "../micfx-dsp" }
+micfx-shared = { path = "../micfx-shared" }
+windows-core = "0.58"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "implement",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_SystemInformation",
+    "Win32_System_LibraryLoader",
+]
+
+[dev-dependencies]
+hound = "3"

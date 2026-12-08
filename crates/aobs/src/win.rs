@@ -107,7 +107,7 @@ pub fn visible_bounds(hwnd: Hwnd) -> Option<Rect> {
     (rect.w > 0 && rect.h > 0).then_some(rect)
 }
 
-fn is_cloaked(hwnd: Hwnd) -> bool {
+pub fn is_cloaked(hwnd: Hwnd) -> bool {
     let mut c: u32 = 0;
     unsafe {
         DwmGetWindowAttribute(h(hwnd), DWMWA_CLOAKED, &mut c as *mut _ as *mut c_void, 4).is_ok() && c != 0

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/spoiler", "crates/aobs"]
+members = ["crates/spoiler", "crates/aobs", "crates/micfx-shared", "crates/micfx-dsp", "crates/micfx"]
 
 [profile.release]
 opt-level = 3
@@ -11,3 +11,11 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The microphone effect (micfx.dll) runs inside audiodg.exe: it must catch its
+# own panics and fall back to passing the mic through, so it unwinds.
+[profile.micfx]
+inherits = "release"
+panic = "unwind"
+lto = "thin"
+codegen-units = 4

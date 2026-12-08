@@ -62,19 +62,92 @@ pub enum Pin {
     Edge,
     /// Open the ruler alignment (a button, not a switch).
     Align,
+    /// Switch to the next device profile (a button showing the current one).
+    Profile,
+    /// Profiles switch with the app in front.
+    AutoProfile,
+    /// Save the profile to a file / add one from a file (buttons).
+    ExportProfile,
+    ImportProfile,
     /// Hide this app (lower-case exe).
     App(Sym),
     /// Veil on this monitor (`MonitorRow::id`).
     Mon(Sym),
+    /// A device's charge, shown not switched (`Device::id`).
+    Bat(Sym),
+    /// A mouse keeps its settings in its own memory (`Device::id`).
+    Mem(Sym),
+    /// Microphone effects on/off, noise suppression, voice (pitch at its
+    /// last value or off), bad connection, hear yourself.
+    MicFx,
+    Denoise,
+    Pitch,
+    Glitch,
+    Listen,
+    /// aobs paints the taskbar.
+    Taskbar,
+    /// A taskbar situation has its own look (`taskbar::STATES` index).
+    TbState(u8),
+    /// That situation's "show desktop" sliver (10) / top line (11).
+    TbPeek(u8),
+    TbLine(u8),
+}
+
+/// Config names of the taskbar situations (`taskbar::STATES` order).
+const TB_KEYS: [&str; 7] = ["desktop", "visible", "maximized", "start", "search", "task_view", "battery"];
+
+fn tb_key(i: u8) -> &'static str {
+    TB_KEYS[i as usize % TB_KEYS.len()]
+}
+
+fn tb_index(key: &str) -> Option<u8> {
+    TB_KEYS.iter().position(|k| *k == key).map(|i| i as u8)
 }
 
 impl Pin {
     /// The switches that always exist.
-    pub const STATIC: [Pin; 7] = [Pin::AltTab, Pin::Perf, Pin::Audio, Pin::Cursor, Pin::Edge, Pin::Align, Pin::Autostart];
+    pub const STATIC: [Pin; 17] = [
+        Pin::AltTab,
+        Pin::Perf,
+        Pin::Audio,
+        Pin::Cursor,
+        Pin::Edge,
+        Pin::Align,
+        Pin::Profile,
+        Pin::AutoProfile,
+        Pin::ExportProfile,
+        Pin::ImportProfile,
+        Pin::MicFx,
+        Pin::Denoise,
+        Pin::Pitch,
+        Pin::Glitch,
+        Pin::Listen,
+        Pin::Taskbar,
+        Pin::Autostart,
+    ];
 
     /// Opens something instead of switching (no switch, a chevron).
     pub fn is_button(self) -> bool {
-        self == Pin::Align
+        matches!(self, Pin::Align | Pin::Profile | Pin::ExportProfile | Pin::ImportProfile)
+    }
+
+    /// Only shows something (no switch, no click).
+    pub fn is_info(self) -> bool {
+        matches!(self, Pin::Bat(_))
+    }
+
+    pub fn bat(dev_id: &str) -> Pin {
+        Pin::Bat(Sym::new(dev_id))
+    }
+
+    pub fn mem(dev_id: &str) -> Pin {
+        Pin::Mem(Sym::new(dev_id))
+    }
+
+    fn device<'a>(self, state: &'a UiState) -> Option<&'a crate::devices::Device> {
+        let (Pin::Bat(s) | Pin::Mem(s)) = self else { return None };
+        let id = s.get();
+        state.devices.iter().find(|d| d.id == id)
     }
 
     pub fn app(exe: &str) -> Pin {
@@ -95,8 +168,23 @@ impl Pin {
             Pin::Cursor => "cursor".into(),
             Pin::Edge => "cursor_edge".into(),
             Pin::Align => "align".into(),
+            Pin::Profile => "profile".into(),
+            Pin::AutoProfile => "profile_apps".into(),
+            Pin::ExportProfile => "profile_export".into(),
+            Pin::ImportProfile => "profile_import".into(),
+            Pin::MicFx => "mic".into(),
+            Pin::Denoise => "mic_denoise".into(),
+            Pin::Pitch => "mic_pitch".into(),
+            Pin::Glitch => "mic_glitch".into(),
+            Pin::Listen => "mic_listen".into(),
+            Pin::Taskbar => "taskbar".into(),
+            Pin::TbState(i) => format!("taskbar_state:{}", tb_key(i)),
+            Pin::TbPeek(i) => format!("taskbar_peek:{}", tb_key(i)),
+            Pin::TbLine(i) => format!("taskbar_line:{}", tb_key(i)),
             Pin::App(s) => format!("app:{}", s.get()),
             Pin::Mon(s) => format!("monitor:{}", s.get()),
+            Pin::Bat(s) => format!("battery:{}", s.get()),
+            Pin::Mem(s) => format!("onboard:{}", s.get()),
         }
     }
 
@@ -106,6 +194,17 @@ impl Pin {
         }
         if let Some(m) = id.strip_prefix("monitor:") {
             return (!m.is_empty()).then(|| Pin::mon(m));
+        }
+        if let Some(d) = id.strip_prefix("battery:") {
+            return (!d.is_empty()).then(|| Pin::bat(d));
+        }
+        if let Some(d) = id.strip_prefix("onboard:") {
+            return (!d.is_empty()).then(|| Pin::mem(d));
+        }
+        for (pre, f) in [("taskbar_state:", Pin::TbState as fn(u8) -> Pin), ("taskbar_peek:", Pin::TbPeek), ("taskbar_line:", Pin::TbLine)] {
+            if let Some(k) = id.strip_prefix(pre) {
+                return tb_index(k).map(f);
+            }
         }
         Pin::STATIC.into_iter().find(|p| p.id() == id)
     }
@@ -125,6 +224,22 @@ impl Pin {
             Pin::Cursor => "Ровный переход курсора".into(),
             Pin::Edge => "Упор между экранами".into(),
             Pin::Align => "Выровнять по линейкам".into(),
+            Pin::Profile => match state.dev_cfg.profiles.get(state.profile_now) {
+                Some(p) => format!("Профиль · {}", p.name),
+                None => "Профиль".into(),
+            },
+            Pin::AutoProfile => "Профиль по приложению".into(),
+            Pin::ExportProfile => "Сохранить профили в файл".into(),
+            Pin::ImportProfile => "Загрузить профили из файла".into(),
+            Pin::MicFx => "Эффекты микрофона".into(),
+            Pin::Denoise => "Шумодав".into(),
+            Pin::Pitch => "Войсченджер".into(),
+            Pin::Glitch => "Плохая связь".into(),
+            Pin::Listen => "Послушать себя".into(),
+            Pin::Taskbar => "Таскбар".into(),
+            Pin::TbState(i) => format!("Таскбар · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
+            Pin::TbPeek(i) => format!("«Свернуть всё» · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
+            Pin::TbLine(i) => format!("Линия таскбара · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
             Pin::App(s) => {
                 let exe = s.get();
                 if let Some(n) = NAMES.with(|m| m.borrow().get(&exe).cloned()) {
@@ -147,6 +262,23 @@ impl Pin {
                     None => NAMES.with(|m| m.borrow().get(&s.get()).cloned()).unwrap_or_else(|| "Монитор".into()),
                 };
                 format!("Завеса · {name}")
+            }
+            Pin::Bat(s) => match self.device(state) {
+                Some(d) => {
+                    remember_name(&d.id, &d.name);
+                    d.name.clone()
+                }
+                None => NAMES.with(|m| m.borrow().get(&s.get()).cloned()).unwrap_or_else(|| "Девайс".into()),
+            },
+            Pin::Mem(s) => {
+                let name = match self.device(state) {
+                    Some(d) => {
+                        remember_name(&d.id, &d.name);
+                        d.name.clone()
+                    }
+                    None => NAMES.with(|m| m.borrow().get(&s.get()).cloned()).unwrap_or_else(|| "мышь".into()),
+                };
+                format!("Сохранять в {name}")
             }
         }
     }
@@ -181,6 +313,86 @@ impl Pin {
                         cv.text(&letter, r, 14.0, Weight::Semibold, theme::WHITE, Align::Center);
                     }
                 }
+            }
+            Pin::Profile => {
+                let icon = state.dev_cfg.profiles.get(state.profile_now).map_or("main", |p| p.icon.as_str());
+                widgets::icon_well(cv, r.x, r.cy(), widgets::profile_tint(icon));
+                widgets::glyph_profile(cv, r, icon);
+            }
+            Pin::AutoProfile => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::APPS);
+                widgets::glyph_apps(cv, r);
+            }
+            Pin::Mem(_) => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::MEMORY);
+                widgets::glyph_chip(cv, r);
+            }
+            Pin::ExportProfile | Pin::ImportProfile => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::FILES);
+                if self == Pin::ExportProfile {
+                    widgets::glyph_export(cv, r);
+                } else {
+                    widgets::glyph_import(cv, r);
+                }
+            }
+            Pin::Bat(s) => {
+                use crate::devices::Kind;
+                // Offline: guess the kind from the id it was pinned with.
+                let kind = self.device(state).map(|d| d.kind).unwrap_or_else(|| {
+                    let id = s.get();
+                    if id == crate::devices::AULA_ID {
+                        Kind::Keyboard
+                    } else {
+                        Kind::Other
+                    }
+                });
+                match kind {
+                    Kind::Keyboard => {
+                        widgets::icon_well(cv, r.x, r.cy(), tint::KEYS);
+                        widgets::glyph_keyboard(cv, r);
+                    }
+                    Kind::Mouse => {
+                        widgets::icon_well(cv, r.x, r.cy(), tint::MOUSE);
+                        widgets::glyph_mouse(cv, r);
+                    }
+                    _ => {
+                        widgets::icon_well(cv, r.x, r.cy(), tint::HEADPHONES);
+                        widgets::glyph_headphones(cv, r);
+                    }
+                }
+            }
+            Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch | Pin::Listen => {
+                let c = match self {
+                    Pin::MicFx => tint::MIC,
+                    Pin::Denoise => tint::DENOISE,
+                    Pin::Pitch => tint::PITCH,
+                    Pin::Glitch => tint::GLITCH,
+                    _ => tint::HEADPHONES,
+                };
+                widgets::icon_well(cv, r.x, r.cy(), c);
+                match self {
+                    Pin::MicFx => widgets::glyph_mic(cv, r),
+                    Pin::Denoise => widgets::glyph_denoise(cv, r),
+                    Pin::Pitch => widgets::glyph_pitch(cv, r),
+                    Pin::Glitch => widgets::glyph_glitch(cv, r),
+                    _ => widgets::glyph_headphones(cv, r),
+                }
+            }
+            Pin::Taskbar | Pin::TbState(_) | Pin::TbPeek(_) | Pin::TbLine(_) => {
+                let (c, g): (Color, fn(&Canvas, R)) = match self {
+                    Pin::TbState(1) => (tint::WINDOW, widgets::glyph_window),
+                    Pin::TbState(2) => (tint::MAXIMIZED, widgets::glyph_maximized),
+                    Pin::TbState(3) => (tint::WINDOWS, widgets::glyph_windows),
+                    Pin::TbState(4) => (tint::SEARCH, widgets::glyph_search),
+                    Pin::TbState(5) => (tint::TASKVIEW, widgets::glyph_taskview),
+                    Pin::TbState(6) => (tint::SAVER, widgets::glyph_saver),
+                    Pin::TbState(_) => (tint::DESKTOP, widgets::glyph_desktop),
+                    Pin::TbPeek(_) => (tint::PEEK, widgets::glyph_peek),
+                    Pin::TbLine(_) => (tint::LINE, widgets::glyph_line),
+                    _ => (tint::TASKBAR, widgets::glyph_taskbar),
+                };
+                widgets::icon_well(cv, r.x, r.cy(), c);
+                g(cv, r);
             }
             Pin::Mon(_) => {
                 widgets::icon_well(cv, r.x, r.cy(), tint::MONITORS);
@@ -221,9 +433,20 @@ impl Pin {
             Pin::Audio => state.teams_audio,
             Pin::Cursor => state.cursor_physical,
             Pin::Edge => state.cursor_edge,
-            Pin::Align => false,
+            Pin::Align | Pin::Profile | Pin::ExportProfile | Pin::ImportProfile | Pin::Bat(_) => false,
+            Pin::AutoProfile => state.dev_cfg.auto_apps,
+            Pin::Mem(s) => state.dev_cfg.onboard.contains(&s.get()),
             Pin::App(s) => state.targets.contains(&s.get()),
             Pin::Mon(_) => self.monitor(state).is_none_or(|(_, m)| m.veiled),
+            Pin::MicFx => state.mic.on,
+            Pin::Denoise => state.mic.denoise,
+            Pin::Pitch => state.mic.pitch.abs() > 0.05,
+            Pin::Glitch => state.mic.glitch_on,
+            Pin::Listen => state.listening,
+            Pin::Taskbar => state.taskbar.on,
+            Pin::TbState(i) => state.taskbar.look(i as usize).on,
+            Pin::TbPeek(i) => state.taskbar.look(i as usize).peek,
+            Pin::TbLine(i) => state.taskbar.look(i as usize).line,
         }
     }
 
@@ -233,6 +456,13 @@ impl Pin {
             Pin::Audio => state.cable == Some(true),
             Pin::Cursor | Pin::Edge | Pin::Align => state.monitors.len() >= 2,
             Pin::Mon(_) => self.monitor(state).is_some(),
+            Pin::Bat(_) => self.charge(state).is_some(),
+            Pin::Mem(_) => self.device(state).is_some_and(|d| d.online && d.onboard),
+            Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch => state.mic_view.slot.ours,
+            Pin::Taskbar => state.tb_view.kind != crate::taskbar::Kind::Xaml,
+            Pin::TbState(_) => state.taskbar.on && state.tb_view.kind != crate::taskbar::Kind::Xaml,
+            Pin::TbPeek(_) => state.taskbar.on && !state.tb_view.win11,
+            Pin::TbLine(_) => state.taskbar.on && state.tb_view.win11,
             _ => true,
         }
     }
@@ -243,12 +473,22 @@ impl Pin {
             Pin::Audio => "Нужен драйвер VB-CABLE",
             Pin::Cursor | Pin::Edge | Pin::Align => "Нужно два монитора и больше",
             Pin::Mon(_) => "Не подключён",
+            Pin::Bat(_) | Pin::Mem(_) => "Не в сети",
+            Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch => "Эффект не установлен в микрофон",
+            Pin::Taskbar => "Эта Windows не даёт менять таскбар",
+            Pin::TbState(_) | Pin::TbPeek(_) | Pin::TbLine(_) => "Оформление таскбара выключено",
             _ => "",
         }
     }
 
-    pub fn action(self, on: bool, state: &UiState) -> UiAction {
-        match self {
+    /// A device's charge while it answers.
+    pub fn charge(self, state: &UiState) -> Option<crate::devices::Battery> {
+        self.device(state).filter(|d| d.online).and_then(|d| d.battery)
+    }
+
+    /// What switching it does (`None`: it only shows something).
+    pub fn action(self, on: bool, state: &UiState) -> Option<UiAction> {
+        Some(match self {
             Pin::AltTab => UiAction::SetAltTabNoGrid(on),
             Pin::Perf => UiAction::SetPerformance(on),
             Pin::Autostart => UiAction::SetAutostart(on),
@@ -256,12 +496,60 @@ impl Pin {
             Pin::Cursor => UiAction::SetCursorPhysical(on),
             Pin::Edge => UiAction::SetCursorEdge(on),
             Pin::Align => UiAction::StartAlign,
+            Pin::Profile => UiAction::NextProfile,
+            Pin::ExportProfile => UiAction::ExportProfile,
+            Pin::ImportProfile => UiAction::ImportProfile,
+            Pin::AutoProfile => UiAction::SetDevices(crate::config::DevicesCfg { auto_apps: on, ..state.dev_cfg.clone() }),
             Pin::App(s) => {
                 let exe = s.get();
                 UiAction::SetTarget { path: state.paths.get(&exe).cloned(), exe, on }
             }
             Pin::Mon(s) => UiAction::SetMonitorVeil { id: s.get(), on },
-        }
+            Pin::Bat(_) => return None,
+            Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch => {
+                let mut m = state.mic.clone();
+                match self {
+                    Pin::MicFx => m.on = on,
+                    Pin::Denoise => m.denoise = on,
+                    Pin::Glitch => m.glitch_on = on,
+                    _ => {
+                        if on {
+                            m.pitch = if m.pitch_last.abs() > 0.05 { m.pitch_last } else { 5.0 };
+                        } else {
+                            if m.pitch.abs() > 0.05 {
+                                m.pitch_last = m.pitch;
+                            }
+                            m.pitch = 0.0;
+                        }
+                    }
+                }
+                if on && self != Pin::MicFx {
+                    m.on = true;
+                }
+                UiAction::SetMic { cfg: m, save: true }
+            }
+            Pin::Listen => UiAction::MicListen(on),
+            Pin::Taskbar | Pin::TbState(_) | Pin::TbPeek(_) | Pin::TbLine(_) => {
+                let mut c = state.taskbar.clone();
+                match self {
+                    Pin::Taskbar => c.on = on,
+                    Pin::TbState(i) => c.look_mut(i as usize).on = on || i == 0,
+                    Pin::TbPeek(i) => c.look_mut(i as usize).peek = on,
+                    Pin::TbLine(i) => c.look_mut(i as usize).line = on,
+                    _ => {}
+                }
+                UiAction::SetTaskbar { cfg: c, save: true }
+            }
+            Pin::Mem(s) => {
+                let id = s.get();
+                let mut d = state.dev_cfg.clone();
+                d.onboard.retain(|x| *x != id);
+                if on {
+                    d.onboard.push(id);
+                }
+                UiAction::SetDevices(d)
+            }
+        })
     }
 }
 
@@ -298,7 +586,21 @@ pub fn tray_row(cv: &Canvas, row: R, pin: Pin, on: f32, press: f32, state: &UiSt
     let lx = icon.right() + 12.0;
     let tw = row.right() - gfx::SWITCH_W - 24.0 - lx;
     cv.text(&pin.label(state), R::new(lx, row.y, tw, row.h), 14.5, Weight::Regular, theme::TEXT, Align::Left);
-    if pin.is_button() {
+    if pin.is_info() {
+        // The charge: percent, then the battery at the right edge. Out of
+        // touch (the device is still there): unknown, three dots.
+        let b = pin.charge(state);
+        let bx = row.right() - 14.0 - 25.0;
+        let lost = b.is_none() && pin.device(state).is_some_and(|d| d.battery.is_some());
+        if lost {
+            widgets::dots_unknown(cv, bx - 8.0, row.cy() + 1.0, theme::TEXT3);
+        } else {
+            let label = b.map_or_else(|| "—".to_string(), |b| format!("{}%", b.pct));
+            let lw = cv.measure(&label, 14.0, Weight::Semibold);
+            cv.text(&label, R::new(bx - 8.0 - lw, row.y, lw, row.h), 14.0, Weight::Semibold, theme::TEXT2, Align::Right);
+        }
+        widgets::battery(cv, bx, row.cy(), b.map_or(0, |b| b.pct), b.is_some_and(|b| b.charging), theme::TEXT2);
+    } else if pin.is_button() {
         gfx::draw_chevron(cv, row.right() - 22.0, row.cy(), theme::TEXT3);
     } else {
         draw_switch(cv, row.right() - gfx::SWITCH_W - 12.0, row.cy(), on, press, false);

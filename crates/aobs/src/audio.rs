@@ -946,18 +946,25 @@ struct Pump {
 
 impl Pump {
     fn new(src: &IMMDevice, dst: &IMMDevice) -> windows::core::Result<Self> {
+        Self::open(src, dst, true, 20, 80)
+    }
+
+    /// `loopback`: what `src` plays; else what `src` (a mic) hears.
+    /// `cushion_ms` / `max_ms`: lead-in and most queued in the output.
+    fn open(src: &IMMDevice, dst: &IMMDevice, loopback: bool, cushion_ms: u32, max_ms: u32) -> windows::core::Result<Self> {
         unsafe {
             let cap_client: IAudioClient = src.Activate(CLSCTX_ALL, None)?;
             let fmt = cap_client.GetMixFormat()?;
-            let r = Self::init(dst, cap_client, fmt);
+            let r = Self::init(dst, cap_client, fmt, loopback, cushion_ms, max_ms);
             CoTaskMemFree(Some(fmt as *const c_void));
             r
         }
     }
 
-    unsafe fn init(dst: &IMMDevice, cap_client: IAudioClient, fmt: *mut WAVEFORMATEX) -> windows::core::Result<Self> {
+    unsafe fn init(dst: &IMMDevice, cap_client: IAudioClient, fmt: *mut WAVEFORMATEX, loopback: bool, cushion_ms: u32, max_ms: u32) -> windows::core::Result<Self> {
         const HNS_MS: i64 = 10_000;
-        cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200 * HNS_MS, 0, fmt, None)?;
+        let flags = if loopback { AUDCLNT_STREAMFLAGS_LOOPBACK } else { 0 };
+        cap_client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200 * HNS_MS, 0, fmt, None)?;
         let cap: IAudioCaptureClient = cap_client.GetService()?;
 
         let ren_client: IAudioClient = dst.Activate(CLSCTX_ALL, None)?;
@@ -984,8 +991,8 @@ impl Pump {
             ren,
             ren_frames,
             block,
-            cushion: rate * 20 / 1000,
-            max_queue: (rate * 80 / 1000).min(ren_frames),
+            cushion: rate * cushion_ms / 1000,
+            max_queue: (rate * max_ms / 1000).min(ren_frames),
             heard: 0,
             dropped: 0,
             peak: 0.0,
@@ -1055,6 +1062,115 @@ impl Drop for Pump {
             let _ = self.ren_client.Stop();
         }
     }
+}
+
+// ------------------------------------------------------ hear yourself --
+
+/// "Послушать себя": the microphone, after its effects, into the default
+/// output, on its own thread, until dropped.
+pub struct Listen {
+    stop: Arc<AtomicBool>,
+    th: Option<JoinHandle<()>>,
+}
+
+impl Listen {
+    /// `mic`: MMDevice id ("" = the default communications mic).
+    pub fn start(mic: String) -> Listen {
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let th = std::thread::Builder::new()
+            .name("aobs-listen".into())
+            .spawn(move || {
+                let Some(_com) = Com::init() else { return };
+                while !st.load(Ordering::Relaxed) {
+                    let r = (|| -> Result<(), String> {
+                        let en = enumerator().map_err(|e| e.to_string())?;
+                        let src = if mic.is_empty() {
+                            default_dev(&en, eCapture, eCommunications).ok_or("no mic")?.dev
+                        } else {
+                            unsafe { en.GetDevice(&HSTRING::from(mic.as_str())) }.map_err(|e| e.to_string())?
+                        };
+                        let dst = default_dev(&en, eRender, eConsole).ok_or("no output")?;
+                        let mut pump = Pump::open(&src, &dst.dev, false, 10, 40).map_err(|e| e.to_string())?;
+                        while !st.load(Ordering::Relaxed) {
+                            pump.step().map_err(|e| e.to_string())?;
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = r {
+                        log(&format!("listen: {e}"));
+                        // device gone / audio restarting: try again shortly
+                        for _ in 0..10 {
+                            if st.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+            })
+            .ok();
+        Listen { stop, th }
+    }
+}
+
+impl Drop for Listen {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.th.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Open the mic `id` the way any app would and record for `ms`: Ok(frames
+/// captured), or why it wouldn't open. Used after putting the mic effect in,
+/// to roll it back when the mic stops working.
+pub fn mic_opens(id: &str, ms: u64) -> Result<u64, String> {
+    let _com = Com::init();
+    unsafe {
+        let en = enumerator().map_err(|e| format!("enumerator: {e}"))?;
+        let dev = en.GetDevice(&HSTRING::from(id)).map_err(|e| format!("device: {e}"))?;
+        let c: IAudioClient = dev.Activate(CLSCTX_ALL, None).map_err(|e| format!("activate: {e}"))?;
+        let fmt = c.GetMixFormat().map_err(|e| format!("format: {e}"))?;
+        let r = c.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, fmt, None);
+        CoTaskMemFree(Some(fmt as *const c_void));
+        r.map_err(|e| format!("initialize: {e}"))?;
+        let cap: IAudioCaptureClient = c.GetService().map_err(|e| format!("capture: {e}"))?;
+        c.Start().map_err(|e| format!("start: {e}"))?;
+        let mut frames = 0u64;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(ms) {
+            while cap.GetNextPacketSize().unwrap_or(0) > 0 {
+                let mut data = std::ptr::null_mut();
+                let (mut n, mut flags) = (0u32, 0u32);
+                if cap.GetBuffer(&mut data, &mut n, &mut flags, None, None).is_err() {
+                    break;
+                }
+                frames += n as u64;
+                let _ = cap.ReleaseBuffer(n);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = c.Stop();
+        Ok(frames)
+    }
+}
+
+/// Active microphones: (MMDevice id, name, is the default communications mic).
+pub fn mics() -> Vec<(String, String, bool)> {
+    let Some(_com) = Com::init() else { return Vec::new() };
+    let Ok(en) = enumerator() else { return Vec::new() };
+    let def = default_dev(&en, eCapture, eCommunications).map(|d| d.id).unwrap_or_default();
+    devices(&en, eCapture)
+        .into_iter()
+        .filter(|d| !is_cable(&d.name))
+        .map(|d| {
+            let is_def = d.id == def;
+            (d.id, d.name, is_def)
+        })
+        .collect()
 }
 
 // --------------------------------------------------------------- probe --

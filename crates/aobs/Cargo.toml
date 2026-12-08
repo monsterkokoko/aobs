@@ -11,6 +11,7 @@ winit = "0.30"
 tray-icon = "0.26"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+micfx-shared = { path = "../micfx-shared" }
 
 [build-dependencies]
 embed-resource = "3"
@@ -33,6 +34,9 @@ features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Storage_FileSystem",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
@@ -44,11 +48,14 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Storage_Packaging_Appx",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

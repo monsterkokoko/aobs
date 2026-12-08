@@ -172,13 +172,16 @@ impl Popup {
                         r.open_settings = true;
                         self.close();
                     }
+                    // Profiles: switch and stay, the row shows the new one.
+                    Some(Hit::Pin(Pin::Profile)) => r.actions.push(UiAction::NextProfile),
+                    Some(Hit::Pin(p)) if p.is_info() => {}
                     Some(Hit::Pin(p)) if p.available(state) && p.is_button() => {
-                        r.actions.push(p.action(true, state));
+                        r.actions.extend(p.action(true, state));
                         self.close();
                     }
                     Some(Hit::Pin(p)) if p.available(state) => {
                         let on = !p.value(state);
-                        r.actions.push(p.action(on, state));
+                        r.actions.extend(p.action(on, state));
                         if let Some((_, a)) = self.pins.iter_mut().find(|(q, _)| *q == p) {
                             a.set_bool(on);
                         }
@@ -206,7 +209,11 @@ impl Popup {
             self.win.refresh_rect();
             let inside = self.card().contains(self.win.cursor_local());
             self.win.set_click_through(!inside);
-            self.win.set_hand_cursor(matches!(self.ix.hover, Some(Hit::Tile | Hit::Settings | Hit::Pin(_) | Hit::Quit)));
+            let hand = match self.ix.hover {
+                Some(Hit::Pin(p)) => !p.is_info(),
+                h => matches!(h, Some(Hit::Tile | Hit::Settings | Hit::Quit)),
+            };
+            self.win.set_hand_cursor(hand);
         }
 
         if !self.ix.is_pressed(Hit::Tile) && self.on.to != if state.enabled { 1.0 } else { 0.0 } {
@@ -301,8 +308,9 @@ impl Popup {
             cv.fill_rrect(grp, 16.0, theme::CELL);
             for (i, h) in rows.iter().copied().enumerate() {
                 let row = R::new(grp.x, grp.y + POP_ROW * i as f32, grp.w, POP_ROW);
-                let hv = ix.hover_v(h);
-                let pv = ix.press_v(h).max(0.0);
+                // A charge only shows: no hover, no press.
+                let info = matches!(h, Hit::Pin(p) if p.is_info());
+                let (hv, pv) = if info { (0.0, 0.0) } else { (ix.hover_v(h), ix.press_v(h).max(0.0)) };
                 if hv + pv > 0.001 {
                     let rr = if i == 0 { R::new(row.x, row.y, row.w, row.h + 0.5) } else { R::new(row.x, row.y - 0.5, row.w, row.h + 0.5) };
                     cv.push_layer(1.0, Some((grp, 16.0)));
@@ -320,7 +328,9 @@ impl Popup {
                     }
                     _ => pins::fixed_row(cv, row, Fixed::Quit),
                 }
-                ix.hit(row, h);
+                if !info {
+                    ix.hit(row, h);
+                }
             }
 
             cv.end_anim();

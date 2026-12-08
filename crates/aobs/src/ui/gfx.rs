@@ -786,6 +786,57 @@ impl<'a> Canvas<'a> {
         unsafe { self.ctx().DrawGeometry(&geom, self.solid(c), width, &self.g.round) };
     }
 
+    fn stops(&self, stops: &[(f32, Color)]) -> Option<ID2D1GradientStopCollection> {
+        let v: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|&(position, color)| D2D1_GRADIENT_STOP { position, color }).collect();
+        let rt: ID2D1RenderTarget = self.ctx().cast().ok()?;
+        unsafe { rt.CreateGradientStopCollection(&v, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok() }
+    }
+
+    /// Linear gradient from `p0` to `p1`.
+    pub fn lin(&self, p0: (f32, f32), p1: (f32, f32), stops: &[(f32, Color)]) -> Option<ID2D1Brush> {
+        let sc = self.stops(stops)?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: pt(p0.0, p0.1), endPoint: pt(p1.0, p1.1) };
+        unsafe { self.ctx().CreateLinearGradientBrush(&props, None, &sc).ok().and_then(|b| b.cast().ok()) }
+    }
+
+    /// Radial gradient around (cx, cy).
+    pub fn rad(&self, cx: f32, cy: f32, rx: f32, ry: f32, stops: &[(f32, Color)]) -> Option<ID2D1Brush> {
+        let sc = self.stops(stops)?;
+        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+            center: pt(cx, cy),
+            gradientOriginOffset: pt(0.0, 0.0),
+            radiusX: rx,
+            radiusY: ry,
+        };
+        unsafe { self.ctx().CreateRadialGradientBrush(&props, None, &sc).ok().and_then(|b| b.cast().ok()) }
+    }
+
+    pub fn fill_rrect_with(&self, r: R, rad: f32, b: &Option<ID2D1Brush>) {
+        if let Some(b) = b {
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: rad, radiusY: rad };
+            unsafe { self.ctx().FillRoundedRectangle(&rr, b) };
+        }
+    }
+
+    pub fn fill_ellipse_with(&self, cx: f32, cy: f32, rx: f32, ry: f32, b: &Option<ID2D1Brush>) {
+        if let Some(b) = b {
+            let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rx, radiusY: ry };
+            unsafe { self.ctx().FillEllipse(&e, b) };
+        }
+    }
+
+    pub fn stroke_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color, width: f32) {
+        let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: rx, radiusY: ry };
+        unsafe { self.ctx().DrawEllipse(&e, self.solid(c), width, None) };
+    }
+
+    /// Clip to a path (pair with `pop_layer`).
+    pub fn push_clip_path(&self, geom: &ID2D1PathGeometry) {
+        if let Ok(g) = geom.cast::<ID2D1Geometry>() {
+            self.push_layer_geom(&g);
+        }
+    }
+
     /// Build a path geometry with a sink callback.
     pub fn path(&self, f: impl FnOnce(&ID2D1GeometrySink)) -> Option<ID2D1PathGeometry> {
         unsafe {
