@@ -88,6 +88,14 @@ pub fn run(dir: &Path, baseline: Option<&Path>) {
             let path = dir.join(format!("{name}-{tag}.png"));
             save(g, &tex, &path);
         }
+        // AOBS_BENCH_FILM=<frames>: the veils' path at 15 fps, for a GIF.
+        if *use_cloud {
+            let n = std::env::var("AOBS_BENCH_FILM").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            for i in 0..n {
+                frame(&mut cloud, 7.3 + i as f32 / 15.0, 0.0);
+                save(g, &tex, &dir.join(format!("film-{i:03}.png")));
+            }
+        }
     }
 }
 
