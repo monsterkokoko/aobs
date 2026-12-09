@@ -14,6 +14,12 @@
 //!   --bench-veil <dir> [old.hlsl]  time a 1080p veil frame on the GPU, save PNGs
 //!   --list-devices         print the keyboards / mice found (see `devices`)
 //!   --render-devart <dir>  the device drawings alone, big, as PNGs
+//!   --render-agents <dir>  the agent notch and the "ИИ-агенты" page, as PNGs
+//!   --render-sensors <dir> the "Датчики" page and the popup with sensors pinned
+//!   --render-trayicons <dir>  sensor / charge tray icons, blown up
+//!   --stats                print what `sysstats` reads on this PC
+//!   --agent claude|codex   run as an AI agent's hook (see `agents`)
+//!   --say <text>           put a message in the agent notch
 
 mod actions;
 mod activity;
@@ -37,6 +43,9 @@ mod llhooks;
 mod mediakeys;
 mod micfx;
 mod monitors;
+mod agent_island;
+mod agents;
+mod claude_spark;
 mod island;
 mod notch;
 mod overlay;
@@ -45,6 +54,8 @@ mod previews;
 mod settings;
 mod shape;
 mod shots;
+mod stat_tray;
+mod sysstats;
 mod taskbar;
 mod ui;
 mod win;
@@ -126,6 +137,11 @@ struct App {
     _ll_hooks: Option<llhooks::LowLevelHooks>,
     /// Hears a second launch (desktop shortcut) asking to open the window.
     _ipc: Option<ui::ipc::Listener>,
+    /// What the AI agents told (see `agents`) and whether their hooks are
+    /// in (None = that agent isn't installed), checked now and then.
+    agent_hub: agents::Hub,
+    agent_hooks: (Option<bool>, Option<bool>),
+    next_agent_check: Instant,
     pid_cache: HashMap<u32, bool>,
     /// Covered windows that moved since the last loop pass.
     moved: HashSet<Hwnd>,
@@ -143,6 +159,8 @@ struct App {
     ui_capture_hidden: bool,
 
     tray: Option<TrayIcon>,
+    /// Sensors and charges standing in the tray as icons of their own.
+    stat_tray: stat_tray::StatTray,
     /// Tray popup, settings window and the notches over hidden windows.
     ui: ui::Ui,
     /// Windows the user chose to show on the stream (eye in the notch).
@@ -239,6 +257,9 @@ impl App {
             stream_pid_cache: HashMap::new(),
             _ll_hooks: None,
             _ipc: None,
+            agent_hub: agents::Hub::default(),
+            agent_hooks: (None, None),
+            next_agent_check: Instant::now(),
             pid_cache: HashMap::new(),
             moved: HashSet::new(),
             preview_watch: None,
@@ -249,6 +270,7 @@ impl App {
             shot_wait_snip: false,
             ui_capture_hidden: false,
             tray: None,
+            stat_tray: Default::default(),
             ui: ui::Ui::new(),
             revealed: HashSet::new(),
             app_names: HashMap::new(),
@@ -338,6 +360,8 @@ impl App {
 
     fn init(&mut self) {
         self._ipc = ui::ipc::Listener::new();
+        agents::start_server(ui::ipc::wake);
+        agents::repoint();
         // No native menu: both clicks open our own popup (see `ui`).
         let mut builder = TrayIconBuilder::new().with_tooltip(self.tooltip());
         if let Some(icon) = self.eye_icon(self.eye_now) {
@@ -390,11 +414,17 @@ impl App {
         self.auto_switch_profile();
         self.rearm_key_hook();
         self.poll_mic();
+        self.sync_tray_icons();
         // The taskbar's look (also follows a hand-edited config).
         taskbar::push(&self.cfg.taskbar);
         taskbar::refresh_view();
         // Task Manager / other tools can drop the entry: keep the switch true.
         self.autostart = autostart::is_on();
+        // Hooks can be edited by hand (or by the agent itself).
+        if Instant::now() >= self.next_agent_check {
+            self.agent_hooks = (agents::installed(agents::Agent::Claude), agents::installed(agents::Agent::Codex));
+            self.next_agent_check = Instant::now() + Duration::from_secs(5);
+        }
         let t1 = t0.elapsed();
         if self.cfg.enabled && !self.always() {
             let signal =
@@ -590,6 +620,82 @@ impl App {
     }
 
     /// A device just ran down to its notice level: the island says so.
+    /// Keep the sensors and charges the user put in the tray there (and
+    /// the sensors sampled while anything shows them).
+    fn sync_tray_icons(&mut self) {
+        use ui::pins::Pin;
+        let icons = ui::pins::parse(&self.cfg.tray_icons);
+        let pinned = ui::pins::parse(&self.cfg.tray_pins);
+        if icons.iter().chain(&pinned).any(|p| p.sensor().is_some()) {
+            sysstats::touch();
+        }
+        let stats = sysstats::get();
+        let grey = ui::gfx::rgba(0.55, 0.55, 0.58, 1.0);
+        let mut wanted = Vec::new();
+        for p in icons {
+            if let Some(s) = p.sensor() {
+                let text = stats.short(s);
+                let detail = stats.detail(s).unwrap_or_else(|| "нет данных".into());
+                let name = match s {
+                    sysstats::Stat::Cpu | sysstats::Stat::CpuTemp if !stats.cpu_name.is_empty() => format!("
+{}", stats.cpu_name),
+                    sysstats::Stat::Gpu | sysstats::Stat::GpuTemp if !stats.gpu_name.is_empty() => format!("
+{}", stats.gpu_name),
+                    _ => String::new(),
+                };
+                let (frame, hot) = stat_tray::Frame::of(s);
+                wanted.push(stat_tray::Want {
+                    id: p.id(),
+                    look: stat_tray::Look {
+                        frame,
+                        hot,
+                        dim: text.is_none(),
+                        text: text.unwrap_or_else(|| "—".into()),
+                        level: Some(stats.level(s).unwrap_or(0.0)),
+                        color: ui::pins::stat_color(s, &stats),
+                    },
+                    tip: format!("{} · {detail}{name}", s.label()),
+                });
+            } else if let Pin::Bat(sym) = p {
+                let id = sym.get();
+                let dev = self.dev_list.iter().find(|d| d.id == id);
+                let name = dev.map_or_else(|| "Девайс".to_string(), |d| d.name.clone());
+                let bat = dev.filter(|d| d.online).and_then(|d| d.battery);
+                let look = match bat {
+                    Some(b) => stat_tray::Look {
+                        text: b.pct.to_string(),
+                        level: Some(b.pct as f32 / 100.0),
+                        color: if b.pct <= 15 {
+                            ui::gfx::hex(0xff453a, 1.0)
+                        } else if b.pct <= 30 && !b.charging {
+                            ui::gfx::hex(0xff9f0a, 1.0)
+                        } else {
+                            ui::gfx::hex(0x34c759, 1.0)
+                        },
+                        dim: false,
+                        frame: stat_tray::Frame::Battery,
+                        hot: false,
+                    },
+                    None => stat_tray::Look {
+                        text: "—".into(),
+                        level: Some(0.0),
+                        color: grey,
+                        dim: true,
+                        frame: stat_tray::Frame::Battery,
+                        hot: false,
+                    },
+                };
+                let tip = match bat {
+                    Some(b) if b.charging => format!("{name} · {}% · заряжается", b.pct),
+                    Some(b) => format!("{name} · {}%", b.pct),
+                    None => format!("{name} · не в сети"),
+                };
+                wanted.push(stat_tray::Want { id: p.id(), look, tip });
+            }
+        }
+        self.stat_tray.sync(wanted, self.icon_size);
+    }
+
     fn tell_low_battery(&mut self) {
         let low: Vec<island::LowBattery> = devices::newly_low(&self.dev_list, &self.cfg.devices.battery_alert, &mut self.low_told)
             .into_iter()
@@ -758,6 +864,8 @@ impl App {
             cursor_edge: self.cfg.cursor_edge,
             autostart: self.autostart,
             pins: ui::pins::parse(&self.cfg.tray_pins),
+            tray_icons: ui::pins::parse(&self.cfg.tray_icons),
+            stats: sysstats::get(),
             devices: self.dev_list.clone(),
             dev_cfg: self.cfg.devices.clone(),
             profile_now: self.profile_now(),
@@ -770,6 +878,12 @@ impl App {
             listening: self.listen.is_some(),
             taskbar: self.cfg.taskbar.clone(),
             tb_view: taskbar::view(),
+            agents: agents::State {
+                claude: self.agent_hooks.0,
+                codex: self.agent_hooks.1,
+                cfg: self.cfg.agents.clone(),
+                view: self.agent_hub.view(),
+            },
         }
     }
 
@@ -929,6 +1043,29 @@ impl App {
                     self.save_config();
                     micfx::push(&self.cfg.mic);
                 }
+                ui::UiAction::SetAgentHooks { agent, on } => {
+                    // The hooks go in once and stay: running sessions keep
+                    // what they read at start, so the switch is aobs
+                    // listening to them or not (at once, everywhere).
+                    if on && agents::installed(agent) != Some(true) {
+                        agents::set_installed(agent, true);
+                    }
+                    match agent {
+                        agents::Agent::Claude => self.cfg.agents.claude = on,
+                        agents::Agent::Codex => self.cfg.agents.codex = on,
+                        agents::Agent::Other => {}
+                    }
+                    self.save_config();
+                    self.agent_hooks = (agents::installed(agents::Agent::Claude), agents::installed(agents::Agent::Codex));
+                }
+                ui::UiAction::SetAgents(c) => {
+                    self.cfg.agents = c;
+                    self.save_config();
+                }
+                ui::UiAction::AgentAnswer { id, allow } => self.agent_hub.answer(id, allow),
+                ui::UiAction::AgentFocus(id) => self.agent_hub.focus(id),
+                ui::UiAction::AgentFocusWork(key) => self.agent_hub.focus_work(key),
+                ui::UiAction::AgentSeen(ids) => self.agent_hub.seen(&ids),
                 ui::UiAction::MicListen(on) => {
                     self.listen = if on { Some(audio::Listen::start(self.mic_id())) } else { None };
                 }
@@ -950,6 +1087,12 @@ impl App {
                 ui::UiAction::SetPins(ids) => {
                     self.cfg.tray_pins = ids;
                     self.save_config();
+                    self.sync_tray_icons();
+                }
+                ui::UiAction::SetTrayIcons(ids) => {
+                    self.cfg.tray_icons = ids;
+                    self.save_config();
+                    self.sync_tray_icons();
                 }
                 ui::UiAction::RememberPath { exe, path } => {
                     if self.cfg.paths.get(&exe) != Some(&path) {
@@ -1060,6 +1203,11 @@ impl App {
                         self.apply_profile(true);
                     }
                 }
+                ui::UiAction::Relight => {
+                    if let Some(d) = &self.devices {
+                        d.relight();
+                    }
+                }
                 ui::UiAction::PreviewIndicate(how) => {
                     if how == "screen" {
                         let state = self.ui_state();
@@ -1126,6 +1274,7 @@ impl App {
         self.pool.clear();
         cloak::clear_spare_under();
         self.tray = None;
+        self.stat_tray = Default::default();
         el.exit();
     }
 
@@ -1658,6 +1807,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.apply_profile(false);
                     }
                     self.tell_low_battery();
+                    self.sync_tray_icons();
                 }
             }
             UserEvent::Key(mediakeys::KeyEvent::NextProfile) => {
@@ -1708,7 +1858,19 @@ impl ApplicationHandler<UserEvent> for App {
                         p.light[1] = b;
                         self.save_config();
                         self.apply_profile(false);
+                    } else if let Some(d) = &self.devices {
+                        // At the end already, but Fn keys may have changed the board.
+                        d.relight();
                     }
+                }
+            }
+            UserEvent::Key(mediakeys::KeyEvent::LightMode(d)) => {
+                let i = self.profile_now();
+                if let Some(p) = self.cfg.devices.profiles.get_mut(i) {
+                    p.light[0] = devices::aula::step_mode(p.light[0], d);
+                    applog::line(&format!("key: light {}", devices::aula::mode_name(p.light[0])));
+                    self.save_config();
+                    self.apply_profile(false);
                 }
             }
             UserEvent::MicChanged => {
@@ -1801,9 +1963,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Tray popup, settings window, notches (input, springs, hover polling).
         // Desktop shortcut (or `--open`): show the settings window.
-        if let Some(text) = ui::ipc::take_say() {
-            self.ui.show_mic(Box::leak(text.into_boxed_str())); // tests only: a few per run
-        }
+        self.agent_hub.poll(&self.cfg.agents);
         if ui::ipc::take_open_request() {
             let state = self.ui_state();
             self.ui.open_settings(&state);
@@ -1815,6 +1975,9 @@ impl ApplicationHandler<UserEvent> for App {
             wake = wake.min(self.next_tick);
         }
         if let Some(t) = self.ui.next_frame() {
+            wake = wake.min(t);
+        }
+        if let Some(t) = self.agent_hub.wake_at() {
             wake = wake.min(t);
         }
         for t in [self.shot_replay_at, self.shot_restore_at].into_iter().flatten() {
@@ -1899,6 +2062,66 @@ fn render_devart(dir: std::path::PathBuf) {
 
 /// `aobs --render-mic <dir>`: the microphone page and its island notice,
 /// offscreen into PNGs.
+/// `aobs --render-sensors <dir>`: the "Датчики" page (with this PC's real
+/// numbers), the main page's row and the tray popup with sensors pinned.
+fn render_sensors(dir: std::path::PathBuf) {
+    use ui::pins::Pin;
+    use sysstats::Stat;
+    ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(g) = ui::gfx::Gfx::new() else { return eprintln!("no gfx") };
+    sysstats::touch();
+    std::thread::sleep(Duration::from_millis(2500));
+    let mouse = devices::Device {
+        id: "logi-g305".into(),
+        name: "Logitech G305".into(),
+        kind: devices::Kind::Mouse,
+        online: true,
+        battery: Some(devices::Battery { pct: 64, charging: false }),
+        ..Default::default()
+    };
+    let head = devices::Device {
+        id: "logi-g435".into(),
+        name: "G435 Headset".into(),
+        kind: devices::Kind::Headset,
+        online: false,
+        battery: Some(devices::Battery { pct: 30, charging: false }),
+        ..Default::default()
+    };
+    let state = ui::UiState {
+        enabled: true,
+        palette: "mist".into(),
+        auto: true,
+        pins: vec![Pin::AltTab, Pin::stat(Stat::Cpu), Pin::stat(Stat::CpuTemp), Pin::bat("logi-g305")],
+        tray_icons: vec![Pin::stat(Stat::CpuTemp), Pin::stat(Stat::Gpu), Pin::bat("logi-g305")],
+        stats: sysstats::get(),
+        devices: vec![mouse, head],
+        ..Default::default()
+    };
+    for (name, scroll) in [("s1-page", 0.0), ("s2-page-bottom", 2000.0), ("s3-main", -1.0)] {
+        let Some(mut s) = settings::Settings::open(&g, &state) else { continue };
+        if scroll >= 0.0 {
+            s.debug_sensors(scroll);
+        } else {
+            s.debug_scroll(560.0);
+        }
+        for _ in 0..90 {
+            s.tick(&g, 1.0 / 60.0, &state);
+        }
+        let path = dir.join(format!("{name}.png"));
+        s.debug_snapshot(&g, &state, path.clone());
+        println!("{}", path.display());
+    }
+    if let Some(mut p) = popup::Popup::open(&g, win::Rect { x: 1700, y: 1060, w: 24, h: 24 }, &state) {
+        for _ in 0..60 {
+            p.tick(&g, 1.0 / 60.0, &state);
+        }
+        let path = dir.join("s4-popup.png");
+        p.debug_snapshot(&g, &state, path.clone());
+        println!("{}", path.display());
+    }
+}
+
 fn render_mic(dir: std::path::PathBuf) {
     use micfx::{Slot, Status, View};
     ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1947,6 +2170,66 @@ fn render_mic(dir: std::path::PathBuf) {
     if let Some(mut i) = island::Island::new_mic(&g, "Без эффектов — голос как обычно") {
         let path = dir.join("m9-island.png");
         i.debug_snapshot(&g, 1.0, path.clone());
+        println!("{}", path.display());
+    }
+}
+
+/// `aobs --render-agents <dir>`: the agent notch (tab, burst, list) and
+/// the "ИИ-агенты" page, drawn offscreen into PNGs.
+fn render_agents(dir: std::path::PathBuf) {
+    ui::snapshot::HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(&dir);
+    let Some(g) = ui::gfx::Gfx::new() else { return eprintln!("no gfx") };
+    let mut hub = agents::Hub::default();
+    hub.demo();
+    let view = hub.view();
+    let only = |k: usize| agents::View { items: vec![view.items[k].clone()], working: Vec::new() };
+    let cases: Vec<(&str, agents::View, u8)> = vec![
+        ("a1-burst-ask", only(0), 1),
+        ("a2-burst-done", only(1), 1),
+        ("a3-burst-say", only(2), 1),
+        ("a4-list", view.clone(), 2),
+        ("a5-rest-asking", view.clone(), 0),
+        ("a6-rest-unread", agents::View { items: vec![view.items[1].clone()], working: view.working.clone() }, 0),
+        ("a7-rest-working", agents::View { items: Vec::new(), working: view.working.clone() }, 0),
+    ];
+    for (name, v, mode) in cases {
+        let Some(mut a) = agent_island::AgentIsland::new(&g) else { continue };
+        let path = dir.join(format!("{name}.png"));
+        a.debug_snapshot(&g, &v, mode, path.clone());
+        println!("{}", path.display());
+    }
+    // Claude's spark: every frame of every state, big.
+    let spec = ui::window::Spec { title: "sheet", rect: win::Rect { x: 0, y: 0, w: 980, h: 520 }, topmost: false, no_activate: true, app_window: false, exclude_from_capture: false };
+    if let Some(mut w) = ui::window::UiWindow::new(&g, &spec, 1.0) {
+        let path = dir.join("a0-spark-sheet.png");
+        w.snapshot = Some(path.clone());
+        w.draw(&g, |cv| {
+            cv.fill_rect(ui::gfx::R::new(0.0, 0.0, 980.0, 520.0), ui::gfx::rgba(0.06, 0.06, 0.07, 1.0));
+            claude_spark::debug_sheet(cv, 10.0, 10.0, 44.0, agent_island::tint(agents::Agent::Claude));
+        });
+        println!("{}", path.display());
+    }
+    let state = ui::UiState {
+        enabled: true,
+        palette: "mist".into(),
+        auto: true,
+        pins: vec![ui::pins::Pin::AgentAnswer],
+        agents: agents::State { claude: Some(true), codex: Some(false), cfg: Default::default(), view: Default::default() },
+        ..Default::default()
+    };
+    for (name, page) in [("a8-page", true), ("a9-main", false)] {
+        let Some(mut s) = settings::Settings::open(&g, &state) else { continue };
+        if page {
+            s.debug_agents();
+        } else {
+            s.debug_scroll(560.0);
+        }
+        for _ in 0..90 {
+            s.tick(&g, 1.0 / 60.0, &state);
+        }
+        let path = dir.join(format!("{name}.png"));
+        s.debug_snapshot(&g, &state, path.clone());
         println!("{}", path.display());
     }
 }
@@ -2616,8 +2899,11 @@ fn main() {
     if let Some(code) = micfx::setup_main(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
-    if let Some(text) = std::env::args().skip_while(|a| a != "--say").nth(1) {
-        std::process::exit(if ui::ipc::ask_running_to_say(&text) { 0 } else { 1 });
+    if let Some(agent) = std::env::args().skip_while(|a| a != "--agent").nth(1) {
+        std::process::exit(agents::hook_main(&agent));
+    }
+    if std::env::args().any(|a| a == "--say") {
+        std::process::exit(agents::say_main(&std::env::args().collect::<Vec<_>>()));
     }
     if std::env::args().any(|a| a == "--micfx-status") {
         return micfx::print_status();
@@ -2645,6 +2931,15 @@ fn main() {
         print!("{}", devices::onboard_dump());
         return;
     }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-sensors").nth(1) {
+        return render_sensors(dir.into());
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-trayicons").nth(1) {
+        return stat_tray::debug_render(std::path::Path::new(&dir));
+    }
+    if std::env::args().any(|a| a == "--stats") {
+        return sysstats::debug_print();
+    }
     if std::env::args().any(|a| a == "--list-devices") {
         for d in devices::debug_list() {
             println!("{d:?}");
@@ -2653,6 +2948,9 @@ fn main() {
     }
     if let Some(dir) = std::env::args().skip_while(|a| a != "--render-taskbar").nth(1) {
         return render_taskbar(dir.into());
+    }
+    if let Some(dir) = std::env::args().skip_while(|a| a != "--render-agents").nth(1) {
+        return render_agents(dir.into());
     }
     if let Some(dir) = std::env::args().skip_while(|a| a != "--render-mic").nth(1) {
         return render_mic(dir.into());

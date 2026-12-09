@@ -91,6 +91,16 @@ pub enum Pin {
     /// That situation's "show desktop" sliver (10) / top line (11).
     TbPeek(u8),
     TbLine(u8),
+    /// An AI agent's hooks (questions and answers in the agent notch).
+    AgentClaude,
+    AgentCodex,
+    /// Agents' questions are answered in the notch.
+    AgentAnswer,
+    /// The agent notch hides until the cursor comes to the top edge.
+    AgentHover,
+    /// A number from the sensors page (`sysstats::Stat` index), shown not
+    /// switched.
+    Stat(u8),
 }
 
 /// Config names of the taskbar situations (`taskbar::STATES` order).
@@ -106,7 +116,7 @@ fn tb_index(key: &str) -> Option<u8> {
 
 impl Pin {
     /// The switches that always exist.
-    pub const STATIC: [Pin; 17] = [
+    pub const STATIC: [Pin; 21] = [
         Pin::AltTab,
         Pin::Perf,
         Pin::Audio,
@@ -123,6 +133,10 @@ impl Pin {
         Pin::Glitch,
         Pin::Listen,
         Pin::Taskbar,
+        Pin::AgentClaude,
+        Pin::AgentCodex,
+        Pin::AgentAnswer,
+        Pin::AgentHover,
         Pin::Autostart,
     ];
 
@@ -133,7 +147,19 @@ impl Pin {
 
     /// Only shows something (no switch, no click).
     pub fn is_info(self) -> bool {
-        matches!(self, Pin::Bat(_))
+        matches!(self, Pin::Bat(_) | Pin::Stat(_))
+    }
+
+    pub fn stat(s: crate::sysstats::Stat) -> Pin {
+        Pin::Stat(s.index())
+    }
+
+    /// The sensor it shows, for `Pin::Stat`.
+    pub fn sensor(self) -> Option<crate::sysstats::Stat> {
+        match self {
+            Pin::Stat(i) => Some(crate::sysstats::Stat::from_index(i)),
+            _ => None,
+        }
     }
 
     pub fn bat(dev_id: &str) -> Pin {
@@ -178,6 +204,10 @@ impl Pin {
             Pin::Glitch => "mic_glitch".into(),
             Pin::Listen => "mic_listen".into(),
             Pin::Taskbar => "taskbar".into(),
+            Pin::AgentClaude => "agent_claude".into(),
+            Pin::AgentCodex => "agent_codex".into(),
+            Pin::AgentAnswer => "agent_answer".into(),
+            Pin::AgentHover => "agent_hover".into(),
             Pin::TbState(i) => format!("taskbar_state:{}", tb_key(i)),
             Pin::TbPeek(i) => format!("taskbar_peek:{}", tb_key(i)),
             Pin::TbLine(i) => format!("taskbar_line:{}", tb_key(i)),
@@ -185,6 +215,7 @@ impl Pin {
             Pin::Mon(s) => format!("monitor:{}", s.get()),
             Pin::Bat(s) => format!("battery:{}", s.get()),
             Pin::Mem(s) => format!("onboard:{}", s.get()),
+            Pin::Stat(i) => format!("stat:{}", crate::sysstats::Stat::from_index(i).key()),
         }
     }
 
@@ -197,6 +228,9 @@ impl Pin {
         }
         if let Some(d) = id.strip_prefix("battery:") {
             return (!d.is_empty()).then(|| Pin::bat(d));
+        }
+        if let Some(k) = id.strip_prefix("stat:") {
+            return crate::sysstats::Stat::from_key(k).map(Pin::stat);
         }
         if let Some(d) = id.strip_prefix("onboard:") {
             return (!d.is_empty()).then(|| Pin::mem(d));
@@ -237,6 +271,11 @@ impl Pin {
             Pin::Glitch => "Плохая связь".into(),
             Pin::Listen => "Послушать себя".into(),
             Pin::Taskbar => "Таскбар".into(),
+            Pin::AgentClaude => "Claude Code в челке".into(),
+            Pin::AgentCodex => "Codex в челке".into(),
+            Pin::AgentAnswer => "Разрешать агентам в челке".into(),
+            Pin::AgentHover => "Прятать челку агентов".into(),
+            Pin::Stat(i) => crate::sysstats::Stat::from_index(i).label().into(),
             Pin::TbState(i) => format!("Таскбар · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
             Pin::TbPeek(i) => format!("«Свернуть всё» · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
             Pin::TbLine(i) => format!("Линия таскбара · {}", crate::taskbar::STATES[i as usize % 7].to_lowercase()),
@@ -394,6 +433,20 @@ impl Pin {
                 widgets::icon_well(cv, r.x, r.cy(), c);
                 g(cv, r);
             }
+            Pin::AgentClaude | Pin::AgentCodex => {
+                let a = if self == Pin::AgentClaude { crate::agents::Agent::Claude } else { crate::agents::Agent::Codex };
+                let well = widgets::icon_well(cv, r.x, r.cy(), crate::agent_island::tint(a));
+                crate::agent_island::logo(cv, well, a);
+            }
+            Pin::AgentAnswer => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::DEMO);
+                crate::agent_island::glyph_answer(cv, r);
+            }
+            Pin::AgentHover => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::DEMO);
+                crate::agent_island::glyph_hover(cv, r);
+            }
+            Pin::Stat(i) => draw_stat_icon(cv, r, crate::sysstats::Stat::from_index(i), state),
             Pin::Mon(_) => {
                 widgets::icon_well(cv, r.x, r.cy(), tint::MONITORS);
                 match self.monitor(state) {
@@ -433,7 +486,7 @@ impl Pin {
             Pin::Audio => state.teams_audio,
             Pin::Cursor => state.cursor_physical,
             Pin::Edge => state.cursor_edge,
-            Pin::Align | Pin::Profile | Pin::ExportProfile | Pin::ImportProfile | Pin::Bat(_) => false,
+            Pin::Align | Pin::Profile | Pin::ExportProfile | Pin::ImportProfile | Pin::Bat(_) | Pin::Stat(_) => false,
             Pin::AutoProfile => state.dev_cfg.auto_apps,
             Pin::Mem(s) => state.dev_cfg.onboard.contains(&s.get()),
             Pin::App(s) => state.targets.contains(&s.get()),
@@ -447,6 +500,10 @@ impl Pin {
             Pin::TbState(i) => state.taskbar.look(i as usize).on,
             Pin::TbPeek(i) => state.taskbar.look(i as usize).peek,
             Pin::TbLine(i) => state.taskbar.look(i as usize).line,
+            Pin::AgentClaude => state.agents.on(crate::agents::Agent::Claude),
+            Pin::AgentCodex => state.agents.on(crate::agents::Agent::Codex),
+            Pin::AgentAnswer => state.agents.cfg.answer,
+            Pin::AgentHover => state.agents.cfg.hover,
         }
     }
 
@@ -463,6 +520,8 @@ impl Pin {
             Pin::TbState(_) => state.taskbar.on && state.tb_view.kind != crate::taskbar::Kind::Xaml,
             Pin::TbPeek(_) => state.taskbar.on && !state.tb_view.win11,
             Pin::TbLine(_) => state.taskbar.on && state.tb_view.win11,
+            Pin::AgentClaude => state.agents.claude.is_some(),
+            Pin::AgentCodex => state.agents.codex.is_some(),
             _ => true,
         }
     }
@@ -477,6 +536,8 @@ impl Pin {
             Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch => "Эффект не установлен в микрофон",
             Pin::Taskbar => "Эта Windows не даёт менять таскбар",
             Pin::TbState(_) | Pin::TbPeek(_) | Pin::TbLine(_) => "Оформление таскбара выключено",
+            Pin::AgentClaude => "Claude Code не найден",
+            Pin::AgentCodex => "Codex не найден",
             _ => "",
         }
     }
@@ -505,7 +566,7 @@ impl Pin {
                 UiAction::SetTarget { path: state.paths.get(&exe).cloned(), exe, on }
             }
             Pin::Mon(s) => UiAction::SetMonitorVeil { id: s.get(), on },
-            Pin::Bat(_) => return None,
+            Pin::Bat(_) | Pin::Stat(_) => return None,
             Pin::MicFx | Pin::Denoise | Pin::Pitch | Pin::Glitch => {
                 let mut m = state.mic.clone();
                 match self {
@@ -529,6 +590,10 @@ impl Pin {
                 UiAction::SetMic { cfg: m, save: true }
             }
             Pin::Listen => UiAction::MicListen(on),
+            Pin::AgentClaude => UiAction::SetAgentHooks { agent: crate::agents::Agent::Claude, on },
+            Pin::AgentCodex => UiAction::SetAgentHooks { agent: crate::agents::Agent::Codex, on },
+            Pin::AgentAnswer => UiAction::SetAgents(crate::config::AgentsCfg { answer: on, ..state.agents.cfg.clone() }),
+            Pin::AgentHover => UiAction::SetAgents(crate::config::AgentsCfg { hover: on, ..state.agents.cfg.clone() }),
             Pin::Taskbar | Pin::TbState(_) | Pin::TbPeek(_) | Pin::TbLine(_) => {
                 let mut c = state.taskbar.clone();
                 match self {
@@ -586,7 +651,14 @@ pub fn tray_row(cv: &Canvas, row: R, pin: Pin, on: f32, press: f32, state: &UiSt
     let lx = icon.right() + 12.0;
     let tw = row.right() - gfx::SWITCH_W - 24.0 - lx;
     cv.text(&pin.label(state), R::new(lx, row.y, tw, row.h), 14.5, Weight::Regular, theme::TEXT, Align::Left);
-    if pin.is_info() {
+    if let Some(s) = pin.sensor() {
+        // The number, then a little meter at the right edge.
+        let bx = row.right() - 14.0 - 25.0;
+        let label = state.stats.text(s).unwrap_or_else(|| "—".into());
+        let lw = cv.measure(&label, 14.0, Weight::Semibold);
+        cv.text(&label, R::new(bx - 8.0 - lw, row.y, lw, row.h), 14.0, Weight::Semibold, theme::TEXT2, Align::Right);
+        widgets::meter(cv, bx, row.cy(), state.stats.level(s).unwrap_or(0.0), stat_color(s, &state.stats));
+    } else if pin.is_info() {
         // The charge: percent, then the battery at the right edge. Out of
         // touch (the device is still there): unknown, three dots.
         let b = pin.charge(state);
@@ -848,4 +920,54 @@ pub fn pin_button(cv: &Canvas, right: f32, cy: f32, pinned: bool, hover: f32, pr
         cv.pop_layer();
     }
     r
+}
+
+/// A sensor's well colour.
+pub fn stat_tint(s: crate::sysstats::Stat) -> Color {
+    use crate::sysstats::Stat;
+    match s {
+        Stat::Cpu => tint::CPU,
+        Stat::Ram => tint::RAM,
+        Stat::Gpu => tint::GPU,
+        Stat::Disk => tint::DISK,
+        Stat::Net => tint::NET,
+        Stat::CpuTemp | Stat::GpuTemp => tint::TEMP,
+    }
+}
+
+/// The colour a sensor's meter takes now: its own, or for a temperature
+/// green → amber → red as it heats up.
+pub fn stat_color(s: crate::sysstats::Stat, st: &crate::sysstats::Stats) -> Color {
+    if !s.is_temp() {
+        return stat_tint(s);
+    }
+    let c = match s {
+        crate::sysstats::Stat::CpuTemp => st.cpu_temp,
+        _ => st.gpu_temp,
+    }
+    .unwrap_or(0.0);
+    temp_color(c)
+}
+
+pub fn temp_color(c: f32) -> Color {
+    let (green, amber, red) = (gfx::hex(0x34c759, 1.0), gfx::hex(0xff9f0a, 1.0), gfx::hex(0xff453a, 1.0));
+    if c < 70.0 {
+        gfx::mix(green, amber, ((c - 55.0) / 15.0).clamp(0.0, 1.0))
+    } else {
+        gfx::mix(amber, red, ((c - 75.0) / 12.0).clamp(0.0, 1.0))
+    }
+}
+
+/// A sensor's 28 px icon: its well and glyph.
+pub fn draw_stat_icon(cv: &Canvas, r: R, s: crate::sysstats::Stat, state: &UiState) {
+    use crate::sysstats::Stat;
+    widgets::icon_well(cv, r.x, r.cy(), stat_tint(s));
+    match s {
+        Stat::Cpu => widgets::glyph_chip(cv, r),
+        Stat::Ram => widgets::glyph_ram(cv, r),
+        Stat::Gpu => widgets::glyph_gpu(cv, r),
+        Stat::Disk => widgets::glyph_disk(cv, r),
+        Stat::Net => widgets::glyph_net(cv, r),
+        Stat::CpuTemp | Stat::GpuTemp => widgets::glyph_thermo(cv, r, state.stats.level(s).unwrap_or(0.5)),
+    }
 }

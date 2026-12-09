@@ -63,6 +63,9 @@ pub struct Config {
     /// Switches pinned to the tray popup, in order (`ui::pins::Pin::id`):
     /// "alttab", "performance", "teams_audio", "cursor", "autostart".
     pub tray_pins: Vec<String>,
+    /// Numbers standing in the tray as icons of their own, in order (pin
+    /// ids: "stat:cpu", "stat:cpu_temp", "battery:<device>").
+    pub tray_icons: Vec<String>,
     /// Old switch: the Mute key (volume-knob press) plays/pauses. Moved into
     /// the first profile's knob press on load (see `migrate`).
     #[serde(skip_serializing)]
@@ -73,6 +76,45 @@ pub struct Config {
     pub mic: MicCfg,
     /// The taskbar's look (see `taskbar`): what TranslucentTB does.
     pub taskbar: TaskbarCfg,
+    /// AI agents in the agent notch (see `agents`).
+    pub agents: AgentsCfg,
+}
+
+/// The agent notch: what it does with the agents' questions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AgentsCfg {
+    /// Permission requests are answered in the notch (else it only shows
+    /// that the agent waits, and the answer is given in its window).
+    pub answer: bool,
+    /// Seconds a question waits in the notch before the agent asks in its
+    /// own window.
+    pub wait: f32,
+    /// Seconds the notch stays open before folding into the eye.
+    pub hold: f32,
+    /// The agent is listened to. Its hooks stay in place when off (taking
+    /// them out wouldn't reach sessions already running): aobs ignores it.
+    pub claude: bool,
+    pub codex: bool,
+    /// The folded tab is hidden until the cursor comes to the top edge
+    /// (a new question or a finished turn still opens it).
+    pub hover: bool,
+}
+
+impl Default for AgentsCfg {
+    fn default() -> Self {
+        Self { answer: true, wait: 60.0, hold: 5.0, claude: true, codex: true, hover: false }
+    }
+}
+
+impl AgentsCfg {
+    pub fn listens(&self, a: crate::agents::Agent) -> bool {
+        match a {
+            crate::agents::Agent::Claude => self.claude,
+            crate::agents::Agent::Codex => self.codex,
+            crate::agents::Agent::Other => true,
+        }
+    }
 }
 
 /// How the taskbar looks in one situation (or for one app's windows).
@@ -293,7 +335,8 @@ impl Default for Profile {
 /// 2 right, 4 middle, 5 back, 6 forward) sends `to` with modifiers `mods`
 /// (bit 0 Ctrl, 1 Shift, 2 Alt, 3 Win) — or, if `act` is set, does that
 /// instead: "tap:<vk>" (a media key), "profile:next", "profile:<name>",
-/// "dpi:cycle" | "dpi:up" | "dpi:down" | "dpi:shift", "off",
+/// "dpi:cycle" | "dpi:up" | "dpi:down" | "dpi:shift",
+/// "light:next" | "light:prev" | "light:up" | "light:down", "off",
 /// "run:<path>" (start a program, open a file), "url:<address>",
 /// "text:<text>" (types it), "macro:<name>" (`DevicesCfg::macros`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -510,10 +553,12 @@ impl Default for Config {
             cursor_edge_fast: 900.0,
             monitor_layout: Default::default(),
             tray_pins: v(&["alttab"]),
+            tray_icons: Vec::new(),
             mute_play_pause: false,
             devices: DevicesCfg::default(),
             mic: MicCfg::default(),
             taskbar: TaskbarCfg::default(),
+            agents: AgentsCfg::default(),
         }
     }
 }

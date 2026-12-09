@@ -50,6 +50,7 @@ pub enum Turn {
     Tabs,
     Undo,
     Light,
+    LightMode,
 }
 
 /// What a knob press does.
@@ -64,7 +65,7 @@ pub enum Press {
 }
 
 impl Turn {
-    pub const ALL: [(Turn, &'static str, &'static str); 7] = [
+    pub const ALL: [(Turn, &'static str, &'static str); 8] = [
         (Turn::Volume, "volume", "Громкость"),
         (Turn::Tracks, "tracks", "Треки"),
         (Turn::Scroll, "scroll", "Прокрутка"),
@@ -72,6 +73,7 @@ impl Turn {
         (Turn::Tabs, "tabs", "Вкладки"),
         (Turn::Undo, "undo", "Отменить / вернуть"),
         (Turn::Light, "light", "Яркость подсветки"),
+        (Turn::LightMode, "light-mode", "Эффект подсветки"),
     ];
 
     pub fn from_id(s: &str) -> Turn {
@@ -115,6 +117,9 @@ pub enum Act {
     DpiUp,
     DpiDown,
     DpiShift,
+    /// Keyboard light: next / previous effect, one step brighter / dimmer.
+    LightMode(i8),
+    Light(i8),
     /// Start a program, open a site, type text, play a macro: index into
     /// `KeyMap::extras`.
     Extra(u16),
@@ -166,6 +171,10 @@ pub fn act_of(r: &crate::config::Remap, cfg: &DevicesCfg) -> Option<Act> {
         "dpi:up" => Act::DpiUp,
         "dpi:down" => Act::DpiDown,
         "dpi:shift" => Act::DpiShift,
+        "light:next" => Act::LightMode(1),
+        "light:prev" => Act::LightMode(-1),
+        "light:up" => Act::Light(1),
+        "light:down" => Act::Light(-1),
         _ => {
             if let Some(vk) = a.strip_prefix("tap:") {
                 Act::Tap(vk.parse().ok()?)
@@ -226,6 +235,8 @@ pub enum KeyEvent {
     Profile(u8),
     /// Keyboard light one step brighter (+1) or dimmer (-1).
     Light(i8),
+    /// Keyboard light: the next (+1) or previous (-1) effect.
+    LightMode(i8),
     /// Mouse DPI: next level round (0), one up (+1) or down (-1).
     Dpi(i8),
     /// DPI shift held (true) or let go.
@@ -382,6 +393,7 @@ fn turn_action(t: Turn, cw: bool) {
         Turn::Tabs => combo(VK_TAB.0, if cw { 1 } else { 3 }),
         Turn::Undo => combo(if cw { 0x59 } else { 0x5A }, 1),
         Turn::Light => emit(KeyEvent::Light(if cw { 1 } else { -1 })),
+        Turn::LightMode => emit(KeyEvent::LightMode(if cw { 1 } else { -1 })),
     }
 }
 
@@ -601,6 +613,8 @@ fn act_down(from: u32, act: Act, map: &KeyMap) {
         Act::DpiUp => emit(KeyEvent::Dpi(1)),
         Act::DpiDown => emit(KeyEvent::Dpi(-1)),
         Act::DpiShift => emit(KeyEvent::DpiShift(true)),
+        Act::LightMode(d) => emit(KeyEvent::LightMode(d)),
+        Act::Light(d) => emit(KeyEvent::Light(d)),
         Act::Extra(i) => {
             if let Some(e) = map.extras.get(i as usize) {
                 actions::press(from, e.clone());
@@ -853,6 +867,8 @@ mod tests {
         assert_eq!(act_of(&r("profile:Нет такого"), &cfg), None);
         assert_eq!(act_of(&r("tap:179"), &cfg), Some(Act::Tap(179)));
         assert_eq!(act_of(&r("dpi:shift"), &cfg), Some(Act::DpiShift));
+        assert_eq!(act_of(&r("light:prev"), &cfg), Some(Act::LightMode(-1)));
+        assert_eq!(act_of(&r("light:up"), &cfg), Some(Act::Light(1)));
         assert_eq!(act_of(&Remap { from: 5, to: 0x43, mods: 1, act: String::new() }, &cfg), Some(Act::Keys { vk: 0x43, mods: 1 }));
         let mut p = Profile::default();
         p.remaps.push(r("dpi:cycle"));

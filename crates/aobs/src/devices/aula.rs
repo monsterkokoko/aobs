@@ -49,6 +49,24 @@ pub fn mode_name(m: u8) -> &'static str {
     MODES.iter().find(|x| x.0 == m).map_or("Свой режим", |x| x.1)
 }
 
+/// The effect `step` places from `cur` (+1 next, -1 previous), in the
+/// order the settings show them (effects, then those from presses), round;
+/// "off" is skipped.
+pub fn step_mode(cur: u8, step: i8) -> u8 {
+    let order: Vec<u8> = MODES
+        .iter()
+        .map(|m| m.0)
+        .filter(|&m| !mode_reacts(m) && m != 20)
+        .chain(MODES.iter().map(|m| m.0).filter(|&m| mode_reacts(m)))
+        .collect();
+    let n = order.len() as i32;
+    match order.iter().position(|&m| m == cur) {
+        Some(i) => order[(i as i32 + step as i32).rem_euclid(n) as usize],
+        None if step < 0 => order[n as usize - 1],
+        None => order[0],
+    }
+}
+
 /// Has speed (steady light and "off" don't move).
 pub fn mode_moves(m: u8) -> bool {
     !matches!(m, 0 | 20)
@@ -138,3 +156,18 @@ fn breath_period(speed: u8) -> f32 {
 const WAVE_FULL: f32 = 0.43;
 const WAVE_FIRST: f32 = 0.745;
 const WAVE_PASS: f32 = 0.647;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_step_round() {
+        assert_eq!(step_mode(0, 1), 2);
+        assert_eq!(step_mode(0, -1), 9);
+        assert_eq!(step_mode(19, 1), 10);
+        assert_eq!(step_mode(9, 1), 0);
+        assert_eq!(step_mode(20, 1), 0);
+        assert_eq!(step_mode(20, -1), 9);
+    }
+}

@@ -160,6 +160,9 @@ enum Cmd {
     /// passes of a band of light over the keys.
     Blink(usize, bool),
     Rescan,
+    /// Send the keyboard light again even if it looks set: the board's own
+    /// keys (Fn+\) change it without telling the PC.
+    Relight,
     /// aobs quits: put the mice back (`Worker::stop`), then say so.
     Stop(Sender<()>),
 }
@@ -198,6 +201,10 @@ impl Devices {
                     }
                     Ok(Cmd::Blink(n, wave)) => w.blink(n, wave),
                     Ok(Cmd::Rescan) => next_scan = Instant::now(),
+                    Ok(Cmd::Relight) => {
+                        w.aula_sent = None;
+                        w.apply_light();
+                    }
                     Ok(Cmd::Stop(done)) => {
                         w.stop();
                         let _ = done.send(());
@@ -253,6 +260,11 @@ impl Devices {
     }
 
     #[allow(dead_code)]
+    /// Put the wanted light on the keyboard again (see `Cmd::Relight`).
+    pub fn relight(&self) {
+        let _ = self.tx.send(Cmd::Relight);
+    }
+
     pub fn rescan(&self) {
         let _ = self.tx.send(Cmd::Rescan);
     }

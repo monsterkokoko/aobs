@@ -799,6 +799,8 @@ impl DevUi {
                 let from = cfg.profiles[pi].remaps.get(i as usize)?.from;
                 set_bind(&mut cfg, pi, from, None);
             }
+            // The one shown again: Fn+\ on the board may have changed it.
+            DevHit::Mode(m) if cfg.profiles[pi].light[0] == m => return Some(UiAction::Relight),
             DevHit::Mode(m) => cfg.profiles[pi].light[0] = m,
             DevHit::Bright(b) => cfg.profiles[pi].light[1] = b.min(4),
             DevHit::Speed(s) => cfg.profiles[pi].light[2] = s.min(4),
@@ -1376,6 +1378,13 @@ const DPI_ACTS: [(&str, &str, &str); 4] = [
     ("dpi:shift", "Сдвиг DPI", "Медленнее, пока держишь — для точного прицела"),
 ];
 
+const LIGHT_ACTS: [(&str, &str, &str); 4] = [
+    ("light:next", "Следующий эффект", "По кругу, как в списке эффектов"),
+    ("light:prev", "Предыдущий эффект", "По кругу, в обратную сторону"),
+    ("light:up", "Подсветка ярче", "На одну ступень"),
+    ("light:down", "Подсветка тусклее", "На одну ступень"),
+];
+
 /// What a bind does, in words.
 fn bind_label(r: &Remap) -> String {
     match r.act.as_str() {
@@ -1400,7 +1409,7 @@ fn bind_label(r: &Remap) -> String {
             } else if let Some(m) = a.strip_prefix("macro:") {
                 m.to_string()
             } else {
-                DPI_ACTS.iter().find(|d| d.0 == a).map_or("—", |d| d.1).to_string()
+                DPI_ACTS.iter().chain(LIGHT_ACTS.iter()).find(|d| d.0 == a).map_or("—", |d| d.1).to_string()
             }
         }
     }
@@ -1473,6 +1482,7 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                     Turn::Tabs => "Следующая / предыдущая",
                     Turn::Undo => "Ctrl+Z / Ctrl+Y",
                     Turn::Light => "Подсветка клавиатуры",
+                    Turn::LightMode => "Следующий / предыдущий",
                 };
                 plain(t.1, t.2, Some(sub), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), Turn::from_id(&p.knob_turn) == t.0)
             })
@@ -1535,6 +1545,12 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                 for (id, label, sub) in DPI_ACTS.iter().copied().filter(|a| !(crate::headset::is_gesture(vk) && a.0 == "dpi:shift")) {
                     let on = is(&|r| r.act == id);
                     push("МЫШЬ", id.into(), label, Some(sub.into()), OptIcon::Glyph(widgets::glyph_dpi, tint::DPI), on);
+                }
+            }
+            if state.devices.iter().any(|d| d.light) {
+                for (id, label, sub) in LIGHT_ACTS {
+                    let on = is(&|r| r.act == id);
+                    push("ПОДСВЕТКА", id.into(), label, Some(sub.into()), OptIcon::Glyph(widgets::glyph_light, tint::LIGHT), on);
                 }
             }
             // Programs, sites, text, macros.

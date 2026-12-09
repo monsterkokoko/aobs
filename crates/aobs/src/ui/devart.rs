@@ -636,7 +636,7 @@ fn photo(cv: &Canvas, id: u32, png: &'static [u8]) -> Option<windows::Win32::Gra
 }
 
 /// PNG bytes → premultiplied BGRA (WIC).
-fn decode(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+pub fn decode(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,

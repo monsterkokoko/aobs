@@ -27,6 +27,10 @@ mod devpage;
 mod micpage;
 #[path = "settings_taskbar.rs"]
 mod tbpage;
+#[path = "settings_agents.rs"]
+mod agentpage;
+#[path = "settings_sensors.rs"]
+mod senspage;
 
 const M: f32 = 30.0; // shadow margin
 const CW: f32 = 440.0;
@@ -125,6 +129,10 @@ enum Hit {
     Mic(micpage::MicHit),
     /// The "Таскбар" page and the pages over it.
     Tb(tbpage::TbHit),
+    /// The "ИИ-агенты" page.
+    Agents(agentpage::AgentHit),
+    /// The "Датчики" page.
+    Sens(senspage::SensHit),
 }
 
 struct Row {
@@ -225,6 +233,10 @@ pub struct Settings {
     mic: micpage::MicUi,
     /// The "Таскбар" page (sub page 6).
     tb: tbpage::TbUi,
+    /// The "ИИ-агенты" page (sub page 7).
+    agents: agentpage::AgentUi,
+    /// The "Датчики" page (sub page 8).
+    sens: senspage::SensUi,
     /// The card widens for that page (0 narrow … 1 wide) to `wide_w`.
     wide: Anim,
     wide_w: f32,
@@ -316,6 +328,8 @@ impl Settings {
             dev: devpage::DevUi::new(state),
             mic: micpage::MicUi::new(state),
             tb: tbpage::TbUi::new(state),
+            agents: agentpage::AgentUi::new(state),
+            sens: senspage::SensUi::new(state),
             wide: Anim::new(0.0, 0.42, 0.9),
             wide_w,
         };
@@ -745,6 +759,27 @@ impl Settings {
                         }
                         self.dirty = true;
                     }
+                    Some(Hit::Agents(agentpage::AgentHit::Open)) => {
+                        self.sub = 7;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                    }
+                    Some(Hit::Agents(h)) => {
+                        r.actions.extend(self.agents.on_click(h, state));
+                        self.dirty = true;
+                    }
+                    Some(Hit::Sens(senspage::SensHit::Open)) => {
+                        self.sub = 8;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                        crate::sysstats::touch();
+                    }
+                    Some(Hit::Sens(h)) => {
+                        r.actions.extend(self.sens.on_click(h, state));
+                        self.dirty = true;
+                    }
                     Some(Hit::Tray) => {
                         self.sub = 3;
                         self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
@@ -922,7 +957,7 @@ impl Settings {
                         self.ix.on_move(m.0, m.1);
                     }
                 }
-                Ev::Wheel(d) if self.page.to > 0.5 && (2..=6).contains(&self.sub) => {
+                Ev::Wheel(d) if self.page.to > 0.5 && (2..=7).contains(&self.sub) => {
                     let max = (self.sub_content_h - self.viewport().h).max(0.0);
                     let to = (self.sub_scroll.to - d * 90.0).clamp(0.0, max);
                     self.sub_scroll.set(to);
@@ -1018,7 +1053,7 @@ impl Settings {
             self.win.refresh_rect();
             let inside = self.card().contains(self.win.cursor_local());
             self.win.set_click_through(!inside);
-            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel | Hit::Dev(_) | Hit::Mic(_) | Hit::Tb(_)))
+            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel | Hit::Dev(_) | Hit::Mic(_) | Hit::Tb(_) | Hit::Agents(_) | Hit::Sens(_)))
                 || (self.ix.hover == Some(Hit::Audio) && state.cable == Some(true))
                 || (matches!(self.ix.hover, Some(Hit::Cursor | Hit::CursorEdge | Hit::AlignOpen)) && state.monitors.len() >= 2)
                 || (self.ix.hover == Some(Hit::Remove) && !state.removing);
@@ -1153,6 +1188,17 @@ impl Settings {
         }
         moving |= self.sub_scroll.step(dt);
         moving |= self.mic.step(dt, state, &self.ix);
+        moving |= self.agents.step(dt, state, &self.ix);
+        moving |= self.sens.step(dt, state, &self.ix);
+        // The sensors page shows live numbers: keep them coming.
+        if self.sub == 8 && self.page.v > 0.01 && !self.closing {
+            crate::sysstats::touch();
+            let v = crate::sysstats::version();
+            if v != self.sens.seen {
+                self.sens.seen = v;
+                self.dirty = true;
+            }
+        }
         let tb_open = self.page.to > 0.5 && self.sub == 6 && !self.closing;
         moving |= self.tb.step(dt, state, &self.ix, tb_open);
         r.actions.append(&mut self.tb.out);
@@ -1199,6 +1245,22 @@ impl Settings {
     pub fn debug_page(&mut self, demo: bool) {
         self.sub = 1;
         self.page = Anim::new(if demo { 1.0 } else { 0.0 }, 0.36, 0.9);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "ИИ-агенты" page without animation.
+    pub fn debug_agents(&mut self) {
+        self.sub = 7;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "Датчики" page without animation, scrolled to `y`.
+    pub fn debug_sensors(&mut self, y: f32) {
+        self.sub = 8;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(y, 0.3, 1.0);
         self.dirty = true;
     }
 
@@ -1512,6 +1574,8 @@ impl Settings {
         let mic = &self.mic;
         let mut mic_layout = self.mic.layout;
         let tb = &self.tb;
+        let agents_ui = &self.agents;
+        let sens_ui = &self.sens;
         let mut tb_layout = self.tb.layout;
         let mut tb_heights: Vec<f32> = self.tb.stack.iter().map(|l| l.content_h).collect();
         let tb_titles = self.tb.titles(state, &self.rows);
@@ -1554,6 +1618,10 @@ impl Settings {
         vals.insert(Pin::AutoProfile, self.dev.auto_sw.v);
         vals.insert(Pin::MicFx, self.mic.on.v);
         vals.insert(Pin::Taskbar, self.tb.on.v);
+        vals.insert(Pin::AgentClaude, self.agents.claude.v);
+        vals.insert(Pin::AgentCodex, self.agents.codex.v);
+        vals.insert(Pin::AgentAnswer, self.agents.answer.v);
+        vals.insert(Pin::AgentHover, self.agents.hover.v);
         vals.insert(Pin::Denoise, self.mic.dn.v);
         vals.insert(Pin::Glitch, self.mic.glitch.v);
         vals.insert(Pin::Listen, self.mic.listen.v);
@@ -1756,7 +1824,7 @@ impl Settings {
 
             // "Devices", "Several monitors" and "Demo features": rows that
             // open their own pages, one group, then "Start with Windows".
-            let more = R::new(x, y, w, ROW * 6.0);
+            let more = R::new(x, y, w, ROW * 8.0);
             cv.fill_rrect(more, 16.0, theme::CELL);
             // Keyboards, mice, profiles.
             devpage::main_row(cv, ix, state, more, R::new(x, y, w, ROW), vp, main_live);
@@ -1768,7 +1836,15 @@ impl Settings {
             let tbr = R::new(x, y + ROW * 2.0, w, ROW);
             row_sep(cv, tbr);
             tbpage::main_row(cv, ix, state, more, tbr, vp, main_live);
-            let dr = R::new(x, y + ROW * 4.0, w, ROW);
+            // Claude Code, Codex.
+            let agr = R::new(x, y + ROW * 3.0, w, ROW);
+            row_sep(cv, agr);
+            agentpage::main_row(cv, ix, state, more, agr, vp, main_live);
+            // CPU, temperatures, charge.
+            let snr = R::new(x, y + ROW * 4.0, w, ROW);
+            row_sep(cv, snr);
+            senspage::main_row(cv, ix, state, more, snr, vp, main_live);
+            let dr = R::new(x, y + ROW * 6.0, w, ROW);
             row_sep(cv, dr);
             let (hv, pv) = (ix.hover_v(Hit::Demo), ix.press_v(Hit::Demo).max(0.0));
             if hv + pv > 0.001 {
@@ -1788,7 +1864,7 @@ impl Settings {
             cv.text(demo_sub, R::new(tx, dr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             draw_chevron(cv, dr.right() - 24.0, dr.cy(), theme::TEXT3);
             ix.hit(dr.intersect(&vp), Hit::Demo);
-            let mr = R::new(x, y + ROW * 3.0, w, ROW);
+            let mr = R::new(x, y + ROW * 5.0, w, ROW);
             row_sep(cv, mr);
             let (hv, pv) = (ix.hover_v(Hit::Monitors), ix.press_v(Hit::Monitors).max(0.0));
             if hv + pv > 0.001 {
@@ -1804,7 +1880,7 @@ impl Settings {
             draw_chevron(cv, mr.right() - 24.0, mr.cy(), theme::TEXT3);
             ix.hit(mr.intersect(&vp), Hit::Monitors);
             // Start with Windows.
-            let sr = R::new(x, y + ROW * 5.0, w, ROW);
+            let sr = R::new(x, y + ROW * 7.0, w, ROW);
             row_sep(cv, sr);
             let (hv, pv) = (ix.hover_v(Hit::Autostart), ix.press_v(Hit::Autostart).max(0.0));
             if hv + pv > 0.001 {
@@ -1820,7 +1896,7 @@ impl Settings {
             draw_switch(cv, sr.right() - SWITCH_W - 16.0, sr.cy(), autostart, pv, false);
             ix.hit(sr.intersect(&vp), Hit::Autostart);
             pin_btn(cv, ix, sr, Hit::Autostart, Pin::Autostart, state, vp, main_live);
-            y += ROW * 6.0 + 26.0;
+            y += ROW * 8.0 + 26.0;
 
             // Apps.
             let right = if chosen > 0 {
@@ -1946,6 +2022,32 @@ impl Settings {
                 }
                 let (end, l) = micpage::page(cv, ix, mic, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
                 mic_layout = l;
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+            }
+
+            // ---------------- "ИИ-агенты" page
+            if page > 0.001 && sub_page == 7 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let end = agentpage::page(cv, ix, agents_ui, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+            }
+
+            // ---------------- "Датчики" page
+            if page > 0.001 && sub_page == 8 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let end = senspage::page(cv, ix, sens_ui, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
                 sub_content_h = end + sub_scroll - vp.y + 24.0;
                 cv.pop_transform();
             }
@@ -2330,6 +2432,8 @@ impl Settings {
                     4 => "Девайсы",
                     5 => "Микрофон",
                     6 => "Таскбар",
+                    7 => "ИИ-агенты",
+                    8 => "Датчики",
                     _ => "Возможности демки",
                 };
                 let over = match sub_page {
@@ -3050,7 +3154,8 @@ fn tray_page(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
     if state.monitors.len() >= 2 {
         rest.extend(state.monitors.iter().map(|m| Pin::mon(&m.id)));
     }
-    // Charge of each device that reports one.
+    // Load and temperatures, the charge of each device that reports one.
+    rest.extend(crate::sysstats::Stat::ALL.into_iter().map(Pin::stat));
     rest.extend(state.devices.iter().filter(|d| d.battery.is_some()).map(|d| Pin::bat(&d.id)));
     // Mice that keep their settings in their own memory.
     rest.extend(state.devices.iter().filter(|d| d.onboard).map(|d| Pin::mem(&d.id)));

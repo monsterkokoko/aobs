@@ -45,6 +45,8 @@ pub struct Popup {
     /// Card grows out of its bottom edge (tray below) or top edge.
     from_bottom: bool,
     dirty: bool,
+    /// The numbers last painted (charges, sensors): repaint when they change.
+    info: String,
 }
 
 impl Popup {
@@ -112,6 +114,7 @@ impl Popup {
             closing: false,
             from_bottom,
             dirty: true,
+            info: String::new(),
         };
         p.show.set(1.0);
         // First frame before showing, so it never flashes empty.
@@ -224,6 +227,23 @@ impl Popup {
             if !self.ix.is_pressed(Hit::Pin(*p)) {
                 a.set_bool(p.value(state));
             }
+        }
+        // Numbers (sensors, charges) change on their own.
+        let info: String = self
+            .pins
+            .iter()
+            .filter(|(p, _)| p.is_info())
+            .map(|(p, _)| match p.sensor() {
+                Some(s) => {
+                    crate::sysstats::touch();
+                    state.stats.text(s).unwrap_or_default()
+                }
+                None => format!("{:?}", p.charge(state)),
+            })
+            .collect();
+        if info != self.info {
+            self.info = info;
+            self.dirty = true;
         }
         let mut moving = self.show.step(dt);
         moving |= self.on.step(dt);

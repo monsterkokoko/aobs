@@ -69,6 +69,7 @@ pub mod tint {
     pub const MACRO: Color = rgba(0.88, 0.22, 0.35, 0.92);
     pub const FILES: Color = rgba(0.30, 0.62, 0.85, 0.92);
     pub const MEMORY: Color = rgba(0.20, 0.66, 0.50, 0.92);
+    pub const AGENTS: Color = rgba(0.62, 0.40, 0.95, 0.92);
     /// Low battery notice.
     pub const LOW: Color = rgba(0.92, 0.26, 0.22, 0.94);
     pub const MIC: Color = rgba(0.86, 0.30, 0.52, 0.92);
@@ -86,6 +87,14 @@ pub mod tint {
     pub const IGNORE: Color = rgba(0.86, 0.28, 0.32, 0.92);
     pub const PEEK: Color = rgba(0.40, 0.46, 0.62, 0.95);
     pub const LINE: Color = rgba(0.70, 0.52, 0.26, 0.92);
+    /// The sensors page and its numbers.
+    pub const SENSORS: Color = rgba(0.96, 0.40, 0.32, 0.92);
+    pub const CPU: Color = rgba(0.20, 0.55, 0.98, 0.92);
+    pub const RAM: Color = rgba(0.70, 0.38, 0.90, 0.92);
+    pub const GPU: Color = rgba(0.30, 0.74, 0.25, 0.92);
+    pub const DISK: Color = rgba(0.95, 0.62, 0.12, 0.92);
+    pub const NET: Color = rgba(0.10, 0.66, 0.82, 0.92);
+    pub const TEMP: Color = rgba(0.94, 0.33, 0.25, 0.92);
 }
 
 /// The separator above a row of an icon group.
@@ -772,4 +781,102 @@ pub fn glyph_line(cv: &Canvas, r: R) {
     cv.push_layer(0.55, None);
     cv.fill_rrect(R::new(x - 9.0, y - 1.0, 18.0, 6.5), 1.6, theme::WHITE);
     cv.pop_layer();
+}
+
+/// Sensors: a gauge with its needle.
+pub fn glyph_gauge(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy() + 2.0);
+    cv.arc(x, y, 8.0, 150.0, 390.0, theme::WHITE, 1.6);
+    let a = (-55.0_f32).to_radians();
+    cv.line(x, y, x + a.cos() * 6.0, y + a.sin() * 6.0, theme::WHITE, 1.7);
+    cv.fill_circle(x, y, 1.9, theme::WHITE);
+}
+
+/// A closed outline through `pts`, offset by (x, y).
+fn outline(cv: &Canvas, x: f32, y: f32, pts: &[(f32, f32)], width: f32) {
+    let mut v: Vec<(f32, f32)> = pts.iter().map(|&(a, b)| (x + a, y + b)).collect();
+    v.push(v[0]);
+    v.push(v[1]);
+    cv.polyline(&v, theme::WHITE, width);
+}
+
+/// Memory: a stick with notches in its sides, four chips and the contacts
+/// below, split by the key.
+pub fn glyph_ram(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy() - 1.0);
+    #[rustfmt::skip]
+    outline(cv, x, y, &[
+        (-10.0, -5.5), (10.0, -5.5), (10.0, -2.6), (8.9, -2.6), (8.9, -0.4), (10.0, -0.4),
+        (10.0, 3.0), (-10.0, 3.0), (-10.0, -0.4), (-8.9, -0.4), (-8.9, -2.6), (-10.0, -2.6),
+    ], 1.4);
+    for i in 0..4 {
+        cv.fill_rrect(R::new(x - 7.0 + i as f32 * 3.8, y - 3.2, 2.6, 4.2), 0.6, theme::WHITE);
+    }
+    for px in [-8.2, -5.9, -3.6, -1.3, 1.0, 5.6, 7.9] {
+        cv.fill_rect(R::new(x + px - 0.65, y + 3.0, 1.3, 2.6), theme::WHITE);
+    }
+}
+
+/// Graphics card: the bracket, the shroud with a big fan and vents, and the
+/// slot contacts below.
+pub fn glyph_gpu(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.polyline(&[(x - 8.6, y - 7.2), (x - 10.6, y - 7.2), (x - 10.6, y + 7.6)], theme::WHITE, 1.4);
+    #[rustfmt::skip]
+    outline(cv, x, y, &[
+        (-8.4, -5.8), (8.6, -5.8), (10.6, -3.8), (10.6, 2.8), (7.6, 2.8), (6.6, 4.6), (-8.4, 4.6),
+    ], 1.4);
+    let (fx, fy, fr) = (x + 4.7, y - 1.5, 3.8);
+    cv.arc(fx, fy, fr, 0.0, 360.0, theme::WHITE, 1.2);
+    for k in 0..4 {
+        let a = k as f32 * 90.0 + 20.0;
+        let p = |d: f32, rad: f32| {
+            let t = (a + d).to_radians();
+            (fx + t.cos() * rad, fy + t.sin() * rad)
+        };
+        cv.polyline(&[p(0.0, 0.8), p(30.0, 1.9), p(70.0, 2.8)], theme::WHITE, 1.1);
+    }
+    cv.fill_circle(fx, fy, 1.1, theme::WHITE);
+    for i in 0..3 {
+        cv.fill_rrect(R::new(x - 6.4, y - 3.8 + i as f32 * 2.3, 5.0, 1.2), 0.6, theme::WHITE);
+    }
+    cv.fill_rect(R::new(x - 6.2, y + 4.6, 5.0, 1.8), theme::WHITE);
+    cv.fill_rect(R::new(x - 0.2, y + 4.6, 3.6, 1.8), theme::WHITE);
+}
+
+/// Disk: a drive with its light.
+pub fn glyph_disk(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.stroke_rrect(R::new(x - 8.5, y - 6.0, 17.0, 12.0), 2.4, theme::WHITE, 1.4);
+    cv.line(x - 8.0, y + 1.0, x + 8.0, y + 1.0, theme::WHITE, 1.2);
+    cv.fill_circle(x + 4.6, y + 3.6, 1.2, theme::WHITE);
+    cv.line(x - 5.0, y + 3.6, x + 0.5, y + 3.6, theme::WHITE, 1.2);
+}
+
+/// Network: an arrow down and an arrow up.
+pub fn glyph_net(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.line(x - 3.5, y - 7.0, x - 3.5, y + 5.0, theme::WHITE, 1.6);
+    poly(cv, &[(x - 3.5, y + 8.0), (x - 7.2, y + 3.6), (x + 0.2, y + 3.6)]);
+    cv.line(x + 3.5, y + 7.0, x + 3.5, y - 5.0, theme::WHITE, 1.6);
+    poly(cv, &[(x + 3.5, y - 8.0), (x - 0.2, y - 3.6), (x + 7.2, y - 3.6)]);
+}
+
+/// Temperature: a thermometer, `level` 0..1 how far it's filled.
+pub fn glyph_thermo(cv: &Canvas, r: R, level: f32) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.stroke_rrect(R::new(x - 2.6, y - 8.6, 5.2, 12.0), 2.6, theme::WHITE, 1.4);
+    cv.fill_circle(x, y + 5.0, 3.9, theme::WHITE);
+    let top = y + 2.0 - 8.0 * level.clamp(0.15, 1.0);
+    cv.fill_rrect(R::new(x - 1.0, top, 2.0, y + 4.0 - top), 1.0, theme::WHITE);
+}
+
+/// A small meter at the right of a row (where a battery would be): 0..1.
+pub fn meter(cv: &Canvas, x: f32, cy: f32, level: f32, c: gfx::Color) {
+    let body = R::new(x, cy - 3.0, 25.0, 6.0);
+    cv.fill_rrect(body, 3.0, rgba(1.0, 1.0, 1.0, 0.12));
+    let w = body.w * level.clamp(0.0, 1.0);
+    if w > 0.5 {
+        cv.fill_rrect(R::new(body.x, body.y, w.max(6.0), body.h), 3.0, c);
+    }
 }
