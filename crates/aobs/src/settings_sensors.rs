@@ -1,11 +1,13 @@
 //! The "Датчики" page: load (CPU, memory, GPU, disk, network), the
 //! temperatures and the devices' charge. Each one goes into the tray menu
 //! (the pin) or stands in the tray as an icon of its own (the switch).
+//! Under the memory: «Очистить память» (`memclean`).
 
 use std::collections::HashMap;
 
 use super::micpage::{note, row_hover, texts};
 use super::*;
+use crate::i18n::tr;
 use crate::sysstats::Stat;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -14,6 +16,8 @@ pub enum SensHit {
     Open,
     /// "Own icon in the tray" switch of this number.
     Icon(Pin),
+    /// Free memory.
+    Purge,
 }
 
 pub struct SensUi {
@@ -66,7 +70,11 @@ impl SensUi {
     }
 
     pub fn on_click(&mut self, h: SensHit, state: &UiState) -> Vec<UiAction> {
-        let SensHit::Icon(p) = h else { return Vec::new() };
+        let p = match h {
+            SensHit::Icon(p) => p,
+            SensHit::Purge => return vec![UiAction::PurgeRam],
+            SensHit::Open => return Vec::new(),
+        };
         let mut ids: Vec<Pin> = state.tray_icons.clone();
         let on = !ids.contains(&p);
         ids.retain(|q| *q != p);
@@ -89,11 +97,11 @@ pub fn main_row(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, grp: R, r:
     widgets::glyph_gauge(cv, row_well(cv, r, tint::SENSORS));
     let n = state.tray_icons.len();
     let sub = if n == 0 {
-        "Нагрузка, температура, заряд".to_string()
+        tr("Нагрузка, температура, заряд").to_string()
     } else {
-        format!("{n} {} в трее", plural(n, "значок", "значка", "значков"))
+        tf!("{} {} в трее", n, plural(n, "значок", "значка", "значков"))
     };
-    texts(cv, r, "Датчики", &sub, 40.0, theme::TEXT3);
+    texts(cv, r, tr("Датчики"), &sub, 40.0, theme::TEXT3);
     draw_chevron(cv, r.right() - 24.0, r.cy(), theme::TEXT3);
     if live {
         ix.hit(r.intersect(&vp), h);
@@ -102,9 +110,18 @@ pub fn main_row(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, grp: R, r:
 
 /// What a row says under its name.
 fn subtitle(p: Pin, state: &UiState) -> String {
+    use crate::memclean::View;
+    if p == Pin::PurgeRam {
+        return match crate::memclean::view() {
+            View::Idle => tr("Кэш и простаивающая память программ").into(),
+            View::Busy => tr("Очищаю…").into(),
+            View::Freed(b) => tf!("Освобождено {}", crate::memclean::size(b)),
+            View::Failed => tr("Не вышло — нужны права администратора").into(),
+        };
+    }
     let st = &state.stats;
     if let Some(s) = p.sensor() {
-        let Some(v) = st.detail(s) else { return "Нет данных".into() };
+        let Some(v) = st.detail(s) else { return tr("Нет данных").into() };
         let name = match s {
             Stat::Cpu if !st.cpu_name.is_empty() => &st.cpu_name,
             Stat::GpuTemp if !st.gpu_name.is_empty() => &st.gpu_name,
@@ -113,9 +130,9 @@ fn subtitle(p: Pin, state: &UiState) -> String {
         return format!("{v} · {name}");
     }
     match p.charge(state) {
-        Some(b) if b.charging => format!("{}% · заряжается", b.pct),
+        Some(b) if b.charging => tf!("{}% · заряжается", b.pct),
         Some(b) => format!("{}%", b.pct),
-        None => "Не в сети".into(),
+        None => tr("Не в сети").into(),
     }
 }
 
@@ -128,11 +145,15 @@ fn group(cv: &Canvas, ix: &mut Interact<Hit>, su: &SensUi, state: &UiState, rows
         if k > 0 {
             row_sep(cv, r);
         }
-        let hit = Hit::Sens(SensHit::Icon(p));
+        // The cleaning is a button: no switch.
+        let button = p == Pin::PurgeRam;
+        let hit = Hit::Sens(if button { SensHit::Purge } else { SensHit::Icon(p) });
         row_hover(cv, ix, grp, r, hit);
         p.draw_icon(cv, R::new(r.x + widgets::ICON_X, r.cy() - 14.0, 28.0, 28.0), state);
         texts(cv, r, &p.label(state), &subtitle(p, state), SWITCH_W + PIN_ROOM, theme::TEXT3);
-        draw_switch(cv, r.right() - SWITCH_W - 16.0, r.cy(), su.v(p), ix.press_v(hit).max(0.0), false);
+        if !button {
+            draw_switch(cv, r.right() - SWITCH_W - 16.0, r.cy(), su.v(p), ix.press_v(hit).max(0.0), false);
+        }
         if live {
             ix.hit(r.intersect(&vp), hit);
         }
@@ -144,37 +165,38 @@ fn group(cv: &Canvas, ix: &mut Interact<Hit>, su: &SensUi, state: &UiState, rows
 #[allow(clippy::too_many_arguments)]
 pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, su: &SensUi, state: &UiState, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
-    cv.text("Датчики", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Датчики"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Переключатель — свой значок в трее, булавка — строка в меню.";
+    let intro = tr("Переключатель — свой значок в трее, булавка — строка в меню.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 22.0;
 
-    let load: Vec<Pin> = LOAD.into_iter().map(Pin::stat).collect();
-    section(cv, "НАГРУЗКА", x, y, w, Some("ЗНАЧОК В ТРЕЕ"));
+    let mut load: Vec<Pin> = LOAD.into_iter().map(Pin::stat).collect();
+    load.insert(2, Pin::PurgeRam);
+    section(cv, tr("НАГРУЗКА"), x, y, w, Some(tr("ЗНАЧОК В ТРЕЕ")));
     y += 26.0;
     y += group(cv, ix, su, state, &load, x, y, w, vp, live) + 26.0;
 
     let temps: Vec<Pin> = TEMPS.into_iter().map(Pin::stat).collect();
-    section(cv, "ТЕМПЕРАТУРА", x, y, w, None);
+    section(cv, tr("ТЕМПЕРАТУРА"), x, y, w, None);
     y += 26.0;
     y += group(cv, ix, su, state, &temps, x, y, w, vp, live) + 10.0;
-    y += note(cv, "Видеокарта во сне температуру не сообщает.", x, y, w);
+    y += note(cv, tr("Видеокарта во сне температуру не сообщает."), x, y, w);
     y += 22.0;
 
-    section(cv, "ЗАРЯД", x, y, w, None);
+    section(cv, tr("ЗАРЯД"), x, y, w, None);
     y += 26.0;
     let bats = batteries(state);
     if bats.is_empty() {
         let grp = R::new(x, y, w, ROW);
         cv.fill_rrect(grp, 16.0, theme::CELL);
-        cv.text("Нет девайсов с батареей", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Нет девайсов с батареей"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
         y += ROW;
     } else {
         y += group(cv, ix, su, state, &bats, x, y, w, vp, live);
     }
     y += 10.0;
-    y += note(cv, "Новый значок Windows прячет под стрелку — перетащи его на таскбар.", x, y, w);
+    y += note(cv, tr("Новый значок Windows прячет под стрелку — перетащи его на таскбар."), x, y, w);
     y
 }

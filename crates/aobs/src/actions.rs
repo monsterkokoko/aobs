@@ -7,26 +7,49 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::config::Macro;
+use windows::Win32::Foundation::RECT;
+
+use crate::config::{Macro, Remap};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Extra {
-    /// A program, file or folder.
-    Run(String),
+    /// A program, file or folder; what to do when its window is already in
+    /// front (`Remap::focused`).
+    Run(String, Focused),
     Url(String),
     Text(String),
     Macro(Macro),
 }
 
+/// A program's bind pressed while its window is in front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Focused {
+    #[default]
+    Nothing,
+    Minimize,
+    /// To the next monitor (left to right, round).
+    Move,
+}
+
+impl Focused {
+    pub fn of(id: &str) -> Self {
+        match id {
+            "min" => Focused::Minimize,
+            "move" => Focused::Move,
+            _ => Focused::Nothing,
+        }
+    }
+}
+
 impl Extra {
     /// From a remap's `act` ("run:…", "url:…", "text:…", "macro:<name>").
-    pub fn of(act: &str, macros: &[Macro]) -> Option<Extra> {
-        let (kind, v) = act.split_once(':')?;
+    pub fn of(r: &Remap, macros: &[Macro]) -> Option<Extra> {
+        let (kind, v) = r.act.split_once(':')?;
         if v.is_empty() {
             return None;
         }
         Some(match kind {
-            "run" => Extra::Run(v.into()),
+            "run" => Extra::Run(v.into(), Focused::of(&r.focused)),
             "url" => Extra::Url(v.into()),
             "text" => Extra::Text(v.into()),
             "macro" => Extra::Macro(macros.iter().find(|m| m.name == v)?.clone()),
@@ -99,7 +122,21 @@ fn worker(rx: mpsc::Receiver<Job>) {
         };
         match job {
             Some(Job::Press(from, e)) => match &*e {
-                Extra::Run(p) => shell_open(p),
+                Extra::Run(p, focused) => {
+                    // Already open: its window comes to the front instead,
+                    // or, if it's there already, does what was chosen.
+                    match running_window(p) {
+                        Some(w) => match in_front_of(w) {
+                            Some(fg) => match focused {
+                                Focused::Nothing => {}
+                                Focused::Minimize => minimize(fg),
+                                Focused::Move => to_next_monitor(fg),
+                            },
+                            None => show_window(w),
+                        },
+                        None => shell_open(p),
+                    }
+                }
                 Extra::Url(u) => shell_open(&full_url(u)),
                 Extra::Text(t) => crate::mediakeys::type_text(t),
                 Extra::Macro(m) => {
@@ -172,7 +209,7 @@ pub fn full_url(u: &str) -> String {
     }
 }
 
-fn shell_open(target: &str) {
+pub(crate) fn shell_open(target: &str) {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -191,9 +228,168 @@ fn shell_open(target: &str) {
     }
 }
 
+/// The open window of the program `target` starts (an .exe, or a
+/// shortcut to one).
+fn running_window(target: &str) -> Option<isize> {
+    let lower = target.to_ascii_lowercase();
+    let exe = if lower.ends_with(".exe") {
+        target.to_string()
+    } else if lower.ends_with(".lnk") {
+        shortcut_target(target).filter(|t| t.to_ascii_lowercase().ends_with(".exe"))?
+    } else {
+        return None;
+    };
+    crate::apps::window_of(&exe)
+}
+
+fn show_window(w: isize) {
+    crate::win::switch_to(w);
+}
+
+/// The window in front belongs to the same program as `w` (a program may
+/// have several windows): that one, unless it's minimized.
+fn in_front_of(w: isize) -> Option<isize> {
+    let fg = crate::win::foreground();
+    (fg != 0 && !crate::win::is_iconic(fg) && crate::win::window_pid(fg) == crate::win::window_pid(w)).then_some(fg)
+}
+
+/// Minimize `w` the way a click on its taskbar button does: the window
+/// minimizes itself, and the front goes to the window under it.
+fn minimize(w: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_MINIMIZE, WM_SYSCOMMAND};
+    let pid = crate::win::window_pid(w);
+    unsafe {
+        let _ = PostMessageW(crate::win::h(w), WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+    }
+    // Some programs keep the front while minimized (keys still go to them,
+    // their taskbar button stays lit): it's handed on then.
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(20));
+        if crate::win::is_iconic(w) {
+            break;
+        }
+    }
+    let fg = crate::win::foreground();
+    if fg == 0 || crate::win::window_pid(fg) == pid {
+        if let Some(next) = crate::apps::next_in_front(pid) {
+            crate::win::switch_to(next);
+        }
+    }
+}
+
+/// Whole monitor and its work area (without the taskbar), screen px.
+type Mon = (RECT, RECT);
+
+fn monitors() -> Vec<Mon> {
+    use windows::Win32::Foundation::{BOOL, LPARAM};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn each(hm: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<Mon>);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(hm, &mut mi).as_bool() {
+            out.push((mi.rcMonitor, mi.rcWork));
+        }
+        BOOL(1)
+    }
+    let mut v: Vec<Mon> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(each), LPARAM(&mut v as *mut Vec<Mon> as isize));
+    }
+    v.sort_by_key(|m| (m.0.left, m.0.top));
+    v
+}
+
+/// The monitor after the one with `r` in it (left to right, round); its
+/// index. None with a single monitor.
+fn next_monitor(mons: &[Mon], r: &RECT) -> Option<(usize, usize)> {
+    if mons.len() < 2 {
+        return None;
+    }
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let inside = |m: &RECT| cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom;
+    let i = mons.iter().position(|m| inside(&m.0)).unwrap_or(0);
+    Some((i, (i + 1) % mons.len()))
+}
+
+/// `r` (on area `from`) at the same place on area `to`, proportionally; no
+/// bigger than `to`.
+fn carry(r: &RECT, from: &RECT, to: &RECT) -> RECT {
+    let (fw, fh) = ((from.right - from.left).max(1), (from.bottom - from.top).max(1));
+    let (tw, th) = (to.right - to.left, to.bottom - to.top);
+    let (w, h) = ((r.right - r.left).min(tw), (r.bottom - r.top).min(th));
+    let x = to.left + ((r.left - from.left) as i64 * tw as i64 / fw as i64) as i32;
+    let y = to.top + ((r.top - from.top) as i64 * th as i64 / fh as i64) as i32;
+    let x = x.clamp(to.left, to.right - w);
+    let y = y.clamp(to.top, to.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+/// Move `w` to the next monitor, keeping it as it is: maximized stays
+/// maximized there, full screen fills the other screen, a normal window
+/// lands at the same spot.
+fn to_next_monitor(w: isize) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, SetWindowPlacement, SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOZORDER,
+        SW_SHOWMAXIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    };
+    let hw = crate::win::h(w);
+    let mons = monitors();
+    unsafe {
+        let mut wr = RECT::default();
+        if GetWindowRect(hw, &mut wr).is_err() {
+            return;
+        }
+        let Some((i, j)) = next_monitor(&mons, &wr) else { return };
+        let (cur, next) = (mons[i], mons[j]);
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(hw, &mut wp).is_ok() && wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+            // The normal place is in workspace coordinates (the primary
+            // monitor's work area is 0,0): to the screen and back.
+            let prim = mons.iter().find(|m| m.0.left == 0 && m.0.top == 0).copied().unwrap_or(cur);
+            let (ox, oy) = (prim.1.left - prim.0.left, prim.1.top - prim.0.top);
+            let n = wp.rcNormalPosition;
+            let n = RECT { left: n.left + ox, top: n.top + oy, right: n.right + ox, bottom: n.bottom + oy };
+            let t = carry(&n, &cur.1, &next.1);
+            wp.rcNormalPosition = RECT { left: t.left - ox, top: t.top - oy, right: t.right - ox, bottom: t.bottom - oy };
+            wp.ptMaxPosition = POINT { x: -1, y: -1 };
+            wp.flags = Default::default();
+            // A maximized window isn't moved by a new normal place alone (it
+            // stays, and comes back on the other monitor later): it's
+            // restored there first, then maximized on that monitor.
+            wp.showCmd = SW_SHOWNORMAL.0 as u32;
+            let _ = SetWindowPlacement(hw, &wp);
+            let _ = ShowWindow(hw, SW_SHOWMAXIMIZED);
+            return;
+        }
+        // Full screen (a game, a video): the whole other screen.
+        let t = if wr == cur.0 { next.0 } else { carry(&wr, &cur.1, &next.1) };
+        let _ = SetWindowPos(hw, None, t.left, t.top, t.right - t.left, t.bottom - t.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Where a shortcut (.lnk) points.
+pub(crate) fn shortcut_target(lnk: &str) -> Option<String> {
+    use windows::core::{Interface, HSTRING};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        // This thread stays in its apartment for the next time.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(lnk), STGM_READ).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
 /// Ask which program (or file) a key starts: the system's open dialog.
 pub fn pick_file(owner: windows::Win32::Foundation::HWND) -> Option<String> {
-    open_file(owner, "Что запускать", &[("Программы", "*.exe;*.lnk;*.bat;*.cmd;*.url"), ("Все файлы", "*.*")])
+    use crate::i18n::tr;
+    open_file(owner, tr("Что запускать"), &[(tr("Программы"), "*.exe;*.lnk;*.bat;*.cmd;*.url"), (tr("Все файлы"), "*.*")])
 }
 
 /// The system's open dialog: a file's path.
@@ -253,12 +449,10 @@ fn file_dialog(owner: windows::Win32::Foundation::HWND, title: &str, save: Optio
 pub fn macro_summary(m: &Macro) -> String {
     let presses = m.steps.iter().filter(|s| !s.1).count();
     let ms: u32 = m.steps.iter().map(|s| s.2).sum();
-    let word = match (presses % 10, presses % 100) {
-        (1, n) if n != 11 => "нажатие",
-        (2..=4, n) if !(12..=14).contains(&n) => "нажатия",
-        _ => "нажатий",
-    };
-    format!("{presses} {word} · {:.1} с", ms as f32 / 1000.0).replace('.', ",")
+    let word = crate::i18n::plural(presses, "нажатие", "нажатия", "нажатий");
+    let secs = format!("{:.1}", ms as f32 / 1000.0);
+    let secs = if crate::i18n::get() == crate::i18n::Lang::En { secs } else { secs.replace('.', ",") };
+    tf!("{} {} · {} с", presses, word, secs)
 }
 
 #[cfg(test)]
@@ -268,13 +462,29 @@ mod tests {
     #[test]
     fn extras_parse() {
         let m = Macro { name: "A".into(), steps: vec![(0x41, false, 0), (0x41, true, 100)], repeat: "once".into() };
-        assert_eq!(Extra::of("run:C:\\x.exe", &[]), Some(Extra::Run("C:\\x.exe".into())));
-        assert_eq!(Extra::of("text:", &[]), None);
-        assert_eq!(Extra::of("macro:A", std::slice::from_ref(&m)), Some(Extra::Macro(m.clone())));
-        assert_eq!(Extra::of("macro:B", std::slice::from_ref(&m)), None);
-        assert_eq!(Extra::of("dpi:up", &[]), None);
+        let r = |act: &str| Remap { act: act.into(), ..Default::default() };
+        assert_eq!(Extra::of(&r("run:C:\\x.exe"), &[]), Some(Extra::Run("C:\\x.exe".into(), Focused::Nothing)));
+        let mv = Remap { focused: "move".into(), ..r("run:C:\\x.exe") };
+        assert_eq!(Extra::of(&mv, &[]), Some(Extra::Run("C:\\x.exe".into(), Focused::Move)));
+        assert_eq!(Extra::of(&r("text:"), &[]), None);
+        assert_eq!(Extra::of(&r("macro:A"), std::slice::from_ref(&m)), Some(Extra::Macro(m.clone())));
+        assert_eq!(Extra::of(&r("macro:B"), std::slice::from_ref(&m)), None);
+        assert_eq!(Extra::of(&r("dpi:up"), &[]), None);
         assert_eq!(full_url("ya.ru"), "https://ya.ru");
         assert_eq!(full_url("http://x"), "http://x");
-        assert_eq!(macro_summary(&m), "1 нажатие · 0,1 с");
+        assert_eq!(macro_summary(&m), "1 нажатие · 0,1 с"); // no-i18n
+    }
+
+    #[test]
+    fn next_monitor_and_carry() {
+        let rc = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let a = (rc(0, 0, 1920, 1080), rc(0, 0, 1920, 1040));
+        let b = (rc(1920, 0, 4480, 1440), rc(1920, 0, 4480, 1400));
+        assert_eq!(next_monitor(&[a], &rc(0, 0, 100, 100)), None);
+        assert_eq!(next_monitor(&[a, b], &rc(100, 100, 500, 500)), Some((0, 1)));
+        assert_eq!(next_monitor(&[a, b], &rc(2000, 100, 2500, 500)), Some((1, 0)));
+        // Half way across stays half way; too big shrinks to fit.
+        assert_eq!(carry(&rc(960, 0, 1160, 100), &a.1, &b.1), rc(3200, 0, 3400, 100));
+        assert_eq!(carry(&rc(0, 0, 3000, 2000), &b.1, &a.1), rc(0, 0, 1920, 1040));
     }
 }

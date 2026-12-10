@@ -5,6 +5,7 @@
 use super::micpage::{note, row_hover, texts};
 use super::*;
 use crate::config::{TaskbarCfg, TbLook, TbRule};
+use crate::i18n::tr;
 use crate::taskbar::{self as tb, Kind, ACCENTS, STATES};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -492,18 +493,18 @@ fn rule_name(r: &TbRule, rows: &[Row]) -> String {
     if !r.app.is_empty() {
         app_name(&r.app, rows)
     } else if !r.class.is_empty() {
-        format!("Класс {}", r.class)
+        tf!("Класс {}", r.class)
     } else {
-        format!("«{}»", r.title)
+        crate::i18n::quoted(&r.title)
     }
 }
 
 fn view_title(v: TbView, state: &UiState, rows: &[Row]) -> String {
     match v {
         TbView::Edit(i, Some(k)) => state.taskbar.look(i as usize).rules.get(k as usize).map(|r| rule_name(r, rows)).unwrap_or_default(),
-        TbView::Edit(i, None) => STATES[i as usize % STATES.len()].to_string(),
-        TbView::Pick(_) => "Добавить приложение".into(),
-        TbView::Ignore => "Не считать окнами".into(),
+        TbView::Edit(i, None) => tr(STATES[i as usize % STATES.len()]).to_string(),
+        TbView::Pick(_) => tr("Добавить приложение").into(),
+        TbView::Ignore => tr("Не считать окнами").into(),
     }
 }
 
@@ -575,9 +576,9 @@ fn nav_row(cv: &Canvas, ix: &mut Interact<Hit>, grp: R, r: R, h: TbHit, title: &
 
 fn now_label(state: &UiState) -> Option<String> {
     let (i, rule) = state.tb_view.now?;
-    let s = STATES.get(i as usize)?.to_lowercase();
+    let s = tr(STATES.get(i as usize)?).to_lowercase();
     Some(match rule.and_then(|k| state.taskbar.look(i as usize).rules.get(k as usize)) {
-        Some(r) => format!("{s} · {}", if r.app.is_empty() { "правило".into() } else { apps::pretty_exe(&r.app) }),
+        Some(r) => format!("{s} · {}", if r.app.is_empty() { tr("правило").into() } else { apps::pretty_exe(&r.app) }),
         None => s,
     })
 }
@@ -589,17 +590,17 @@ pub fn main_row(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, grp: R, r:
     widgets::glyph_taskbar(cv, row_well(cv, r, tint::TASKBAR));
     let c = &state.taskbar;
     let sub = if !c.on {
-        "Прозрачность, размытие, акрил".to_string()
+        tr("Прозрачность, размытие, акрил").to_string()
     } else if state.tb_view.kind == Kind::Xaml {
-        "Эта Windows не даёт его менять".to_string()
+        tr("Эта Windows не даёт его менять").to_string()
     } else {
         match now_label(state) {
             Some(n) => format!("{} · {n}", tb::summary(c.look(state.tb_view.now.map_or(0, |n| n.0 as usize)))),
-            None => "Включено".to_string(),
+            None => tr("Включено").to_string(),
         }
     };
     let warn = c.on && state.tb_view.kind == Kind::Xaml;
-    texts(cv, r, "Таскбар", &sub, 40.0, if warn { theme::RED } else { theme::TEXT3 });
+    texts(cv, r, tr("Таскбар"), &sub, 40.0, if warn { theme::RED } else { theme::TEXT3 });
     draw_chevron(cv, r.right() - 24.0, r.cy(), theme::TEXT3);
     if live {
         ix.hit(r.intersect(&vp), h);
@@ -612,9 +613,9 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, x: 
     let c = tu.cfg(state);
     let v = &state.tb_view;
     let mut y = y0;
-    cv.text("Таскбар", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Таскбар"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Свой таскбар в каждой ситуации.";
+    let intro = tr("Свой таскбар в каждой ситуации.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
@@ -625,16 +626,16 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, x: 
     cv.fill_rrect(grp, 16.0, theme::CELL);
     let r0 = R::new(x, y, w, ROW);
     let (status, warn) = if !c.on {
-        ("Выключено — как в Windows".to_string(), false)
+        (tr("Выключено — как в Windows").to_string(), false)
     } else if v.kind == Kind::Xaml {
-        ("Эта Windows 11 не даёт его менять".to_string(), true)
+        (tr("Эта Windows 11 не даёт его менять").to_string(), true)
     } else {
-        (now_label(state).map_or("Включено".to_string(), |n| format!("Сейчас: {n}")), false)
+        (now_label(state).map_or(tr("Включено").to_string(), |n| tf!("Сейчас: {}", n)), false)
     };
     let hh = Hit::Tb(TbHit::On);
     row_hover(cv, ix, grp, r0, hh);
     widgets::glyph_taskbar(cv, row_well(cv, r0, tint::TASKBAR));
-    texts(cv, r0, "Своё оформление", &status, SWITCH_W + PIN_ROOM, if warn { theme::RED } else { theme::TEXT3 });
+    texts(cv, r0, tr("Своё оформление"), &status, SWITCH_W + PIN_ROOM, if warn { theme::RED } else { theme::TEXT3 });
     draw_switch(cv, r0.right() - SWITCH_W - 16.0, r0.cy(), tu.on.v, ix.press_v(hh).max(0.0), false);
     if live {
         ix.hit(r0.intersect(&vp), hh);
@@ -645,14 +646,14 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, x: 
         let rr = R::new(x, y, w, ROW);
         row_sep(cv, rr);
         widgets::glyph_power(cv, row_well(cv, rr, tint::LOW));
-        let bw = row_button(cv, ix, rr, "Закрыть", TbHit::CloseTtb, rr.right() - 16.0, live, vp);
-        texts(cv, rr, "Запущен TranslucentTB", "Закроется и уйдёт из автозапуска", bw + 26.0, theme::TEXT3);
+        let bw = row_button(cv, ix, rr, tr("Закрыть"), TbHit::CloseTtb, rr.right() - 16.0, live, vp);
+        texts(cv, rr, tr("Запущен TranslucentTB"), tr("Закроется и уйдёт из автозапуска"), bw + 26.0, theme::TEXT3);
         y += ROW;
     }
     y += 26.0;
 
     // ---- situations
-    section(cv, "КОГДА", x, y, w, None);
+    section(cv, tr("КОГДА"), x, y, w, None);
     y += 26.0;
     let grp = R::new(x, y, w, ROW * STATES.len() as f32);
     cv.fill_rrect(grp, 16.0, theme::CELL);
@@ -664,11 +665,11 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, x: 
         }
         state_glyph(cv, rr, i);
         let l = c.look(i);
-        let mut sub = if i > 0 && !l.on { "Не меняет таскбар".to_string() } else { tb::summary(l) };
+        let mut sub = if i > 0 && !l.on { tr("Не меняет таскбар").to_string() } else { tb::summary(l) };
         if !l.rules.is_empty() && (i > 0 && l.on) {
             sub.push_str(&format!(" · {} {}", l.rules.len(), plural(l.rules.len(), "правило", "правила", "правил")));
         }
-        nav_row(cv, ix, grp, rr, TbHit::State(i as u8), name, &sub, theme::TEXT3, vp, live);
+        nav_row(cv, ix, grp, rr, TbHit::State(i as u8), tr(name), &sub, theme::TEXT3, vp, live);
         if now == Some(i) {
             // A dot for "right now", left of the chevron.
             cv.fill_circle(rr.right() - 44.0, rr.cy(), 3.5, theme::ACCENT);
@@ -676,25 +677,25 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, x: 
         y += ROW;
     }
     y += 10.0;
-    y += note(cv, "Ниже в списке — главнее.", x, y, w);
+    y += note(cv, tr("Ниже в списке — главнее."), x, y, w);
     y += 22.0;
 
     // ---- windows that don't count
-    section(cv, "ИСКЛЮЧЕНИЯ", x, y, w, None);
+    section(cv, tr("ИСКЛЮЧЕНИЯ"), x, y, w, None);
     y += 26.0;
     let rr = R::new(x, y, w, ROW);
     cv.fill_rrect(rr, 16.0, theme::CELL);
     widgets::glyph_ignore(cv, row_well(cv, rr, tint::IGNORE));
     let n = c.ignore_apps.len() + c.ignore_classes.len() + c.ignore_titles.len();
     let sub = match c.ignore_apps.first() {
-        _ if n == 0 => "Нет".to_string(),
+        _ if n == 0 => tr("Нет##none").to_string(),
         Some(e) if n == 1 => apps::pretty_exe(e),
-        Some(e) => format!("{} и ещё {}", apps::pretty_exe(e), n - 1),
+        Some(e) => tf!("{} и ещё {}", apps::pretty_exe(e), n - 1),
         None => format!("{n} {}", plural(n, "правило", "правила", "правил")),
     };
-    nav_row(cv, ix, rr, rr, TbHit::Ignore, "Не считать окнами", &sub, theme::TEXT3, vp, live);
+    nav_row(cv, ix, rr, rr, TbHit::Ignore, tr("Не считать окнами"), &sub, theme::TEXT3, vp, live);
     y += ROW + 10.0;
-    y += note(cv, "Их окна не меняют вид таскбара.", x, y, w);
+    y += note(cv, tr("Их окна не меняют вид таскбара."), x, y, w);
     y + 4.0
 }
 
@@ -851,14 +852,14 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
     cv.text(&title, R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
     let intro = match (iu, rule) {
-        (_, Some(_)) => "Когда это окно впереди.",
-        (0, _) => "Окон нет или все свёрнуты.",
-        (1, _) => "На экране есть окно, но не развёрнутое.",
-        (2, _) => "Окно развёрнуто во весь экран.",
-        (3, _) => "Пока открыто меню «Пуск».",
-        (4, _) => "Пока открыт поиск Windows.",
-        (5, _) => "Пока открыто представление задач.",
-        _ => "Пока включена экономия заряда.",
+        (_, Some(_)) => tr("Когда это окно впереди."),
+        (0, _) => tr("Окон нет или все свёрнуты."),
+        (1, _) => tr("На экране есть окно, но не развёрнутое."),
+        (2, _) => tr("Окно развёрнуто во весь экран."),
+        (3, _) => tr("Пока открыто меню «Пуск»."),
+        (4, _) => tr("Пока открыт поиск Windows."),
+        (5, _) => tr("Пока открыто представление задач."),
+        _ => tr("Пока включена экономия заряда."),
     };
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
@@ -875,14 +876,14 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
     if own {
         let rr = R::new(x, y, w, ROW);
         cv.fill_rrect(rr, 16.0, theme::CELL);
-        let sub = if l.on { "Таскбар меняется в этой ситуации" } else { "Выключено — пропускается" };
-        switch_row(cv, ix, state, rr, rr, TbHit::Enabled, tu.enabled.v, "Свой вид", sub, Some(Pin::TbState(i)), vp, live, |cv, r| state_glyph(cv, r, iu));
+        let sub = if l.on { tr("Таскбар меняется в этой ситуации") } else { tr("Выключено — пропускается") };
+        switch_row(cv, ix, state, rr, rr, TbHit::Enabled, tu.enabled.v, tr("Свой вид"), sub, Some(Pin::TbState(i)), vp, live, |cv, r| state_glyph(cv, r, iu));
         y += ROW + 22.0;
     }
     cv.push_layer(if !own || l.on { 1.0 } else { 0.45 }, None);
 
     // ---- effect: five little pictures
-    section(cv, "ЭФФЕКТ", x, y, w, None);
+    section(cv, tr("ЭФФЕКТ"), x, y, w, None);
     y += 26.0;
     let gap = 8.0;
     let tw = (w - gap * 4.0) / 5.0;
@@ -901,7 +902,7 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
         mock(cv, cell, 12.0, &t, v.win11, false);
         cv.pop_transform();
         let col = gfx::mix(theme::TEXT2, theme::TEXT, (near + hv * 0.4).min(1.0));
-        cv.text(label, R::new(cell.x - 4.0, cell.bottom() + 5.0, cell.w + 8.0, 18.0), 12.0, if near > 0.5 { Weight::Semibold } else { Weight::Regular }, col, Align::Center);
+        cv.text(tr(label), R::new(cell.x - 4.0, cell.bottom() + 5.0, cell.w + 8.0, 18.0), 12.0, if near > 0.5 { Weight::Semibold } else { Weight::Regular }, col, Align::Center);
         if edit_live {
             ix.hit(R::new(cell.x, cell.y, cell.w, th + 24.0).intersect(&vp), h);
         }
@@ -913,7 +914,7 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
         // Nothing to say on 10; on 11 blur falls back to acrylic.
     }
     if v.win11 && l.accent == "blur" {
-        y += note(cv, "На Windows 11 размытие рисуется акрилом.", x, y - 8.0, w) - 4.0;
+        y += note(cv, tr("На Windows 11 размытие рисуется акрилом."), x, y - 8.0, w) - 4.0;
     }
 
     // ---- colour: only for solid and acrylic (it slides open / shut)
@@ -929,7 +930,7 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
         cv.push_layer(show, Some((clip, 0.0)));
         let col_live = edit_live && tu.col_t.to > 0.5;
         let hv = clip.intersect(&vp);
-        section(cv, "ЦВЕТ", x, y, w, Some(&format!("#{cr:02X}{cg:02X}{cb:02X}")));
+        section(cv, tr("ЦВЕТ"), x, y, w, Some(&format!("#{cr:02X}{cg:02X}{cb:02X}")));
         let mut cy0 = y + 26.0;
         let grp = R::new(x, cy0, w, card_h);
         cv.fill_rrect(grp, 16.0, theme::CELL);
@@ -983,7 +984,7 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
             let rr = R::new(x, cy0, w, ROW);
             cv.push_layer(at, Some((R::new(x, cy0, w, ROW * at), 0.0)));
             cv.fill_rect(R::new(rr.x + 16.0, rr.y, rr.w - 16.0, 0.75), theme::SEP);
-            cv.text("Плотность", R::new(rr.x + 16.0, rr.y, 96.0, rr.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
+            cv.text(tr("Плотность"), R::new(rr.x + 16.0, rr.y, 96.0, rr.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
             let ab = R::new(rr.x + 108.0, rr.cy() - 12.0, rr.w - 108.0 - 16.0 - 52.0, 24.0);
             let av = ca as f32 / 255.0;
             alpha_bar(cv, ab, cur_c);
@@ -1001,22 +1002,22 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
     }
 
     // ---- details: the sliver (10) or the line (11)
-    section(cv, "ДЕТАЛИ", x, y, w, None);
+    section(cv, tr("ДЕТАЛИ"), x, y, w, None);
     y += 26.0;
     let rr = R::new(x, y, w, ROW);
     cv.fill_rrect(rr, 16.0, theme::CELL);
     let pin = |p: Pin| if rule.is_none() { Some(p) } else { None };
     if v.win11 {
-        switch_row(cv, ix, state, rr, rr, TbHit::Line, tu.line.v, "Линия сверху", "Тонкая граница таскбара", pin(Pin::TbLine(i)), vp, edit_live, |cv, r| widgets::glyph_line(cv, row_well(cv, r, tint::LINE)));
+        switch_row(cv, ix, state, rr, rr, TbHit::Line, tu.line.v, tr("Линия сверху"), tr("Тонкая граница таскбара"), pin(Pin::TbLine(i)), vp, edit_live, |cv, r| widgets::glyph_line(cv, row_well(cv, r, tint::LINE)));
     } else {
-        switch_row(cv, ix, state, rr, rr, TbHit::Peek, tu.peek.v, "Кнопка «Свернуть всё»", "Полоска в правом углу", pin(Pin::TbPeek(i)), vp, edit_live, |cv, r| widgets::glyph_peek(cv, row_well(cv, r, tint::PEEK)));
+        switch_row(cv, ix, state, rr, rr, TbHit::Peek, tu.peek.v, tr("Кнопка «Свернуть всё»"), tr("Полоска в правом углу"), pin(Pin::TbPeek(i)), vp, edit_live, |cv, r| widgets::glyph_peek(cv, row_well(cv, r, tint::PEEK)));
     }
     y += ROW + 26.0;
     cv.pop_layer(); // dim while off
 
     // ---- apps with their own look (visible / maximized)
     if rule.is_none() && (iu == 1 || iu == 2) {
-        section(cv, "ПРИЛОЖЕНИЯ", x, y, w, None);
+        section(cv, tr("ПРИЛОЖЕНИЯ"), x, y, w, None);
         y += 26.0;
         let n = l.rules.len();
         let grp = R::new(x, y, w, ROW * (n + 1) as f32);
@@ -1039,9 +1040,9 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
             row_sep(cv, rr);
         }
         widgets::glyph_plus(cv, row_well(cv, rr, tint::APPS));
-        nav_row(cv, ix, grp, rr, TbHit::AddRule, "Добавить приложение", "", theme::TEXT3, vp, live);
+        nav_row(cv, ix, grp, rr, TbHit::AddRule, tr("Добавить приложение"), "", theme::TEXT3, vp, live);
         y += ROW + 10.0;
-        y += note(cv, "Когда их окно впереди, таскбар — по-своему.", x, y, w);
+        y += note(cv, tr("Когда их окно впереди, таскбар — по-своему."), x, y, w);
         y += 22.0;
     }
 
@@ -1054,7 +1055,7 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
         if hv + pv > 0.001 {
             cv.fill_rrect(rr, 16.0, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
         }
-        cv.text("Убрать приложение", rr, 15.0, Weight::Regular, theme::RED, Align::Center);
+        cv.text(tr("Убрать приложение"), rr, 15.0, Weight::Regular, theme::RED, Align::Center);
         if live {
             ix.hit(rr.intersect(&vp), h);
         }
@@ -1066,9 +1067,9 @@ fn editor(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, i: u8, rule: Option<u1
 #[allow(clippy::too_many_arguments)]
 fn pick_apps(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, rows: &[Row], i: u8, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
-    cv.text("Приложение", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Приложение"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = format!("Свой таскбар, когда его окно впереди ({}).", STATES[i as usize].to_lowercase());
+    let intro = tf!("Свой таскбар, когда его окно впереди ({}).", tr(STATES[i as usize]).to_lowercase());
     let (_, ih) = cv.g.measure(&intro, 13.5, Weight::Regular, w);
     cv.para(&intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
@@ -1077,7 +1078,7 @@ fn pick_apps(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, rows: &[Row],
     let grp = R::new(x, y, w, ROW * list.len().max(1) as f32);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     if list.is_empty() {
-        cv.text("Ищу приложения…", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Ищу приложения…"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
     }
     for (k, (n, r)) in list.iter().enumerate() {
         let rr = R::new(x, y, w, ROW);
@@ -1086,7 +1087,7 @@ fn pick_apps(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, rows: &[Row],
                 row_sep(cv, rr);
             }
             app_icon(cv, rr, &r.app.exe, rows);
-            let sub = if r.running { r.app.exe.clone() } else { format!("{} · не запущено", r.app.exe) };
+            let sub = if r.running { r.app.exe.clone() } else { tf!("{} · не запущено", r.app.exe) };
             nav_row(cv, ix, grp, rr, TbHit::PickApp(*n as u16), &r.app.name, &sub, theme::TEXT3, vp, live);
         }
         y += ROW;
@@ -1098,16 +1099,16 @@ fn pick_apps(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, rows: &[Row],
 fn ignore_page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, rows: &[Row], x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let c = tu.cfg(state);
     let mut y = y0;
-    cv.text("Не считать окнами", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Не считать окнами"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Окна этих приложений таскбар не замечает.";
+    let intro = tr("Окна этих приложений таскбар не замечает.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
     let grp = R::new(x, y, w, ROW * rows.len().max(1) as f32);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     if rows.is_empty() {
-        cv.text("Ищу приложения…", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Ищу приложения…"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
     }
     for (n, r) in rows.iter().enumerate() {
         let rr = R::new(x, y, w, ROW);
@@ -1119,7 +1120,7 @@ fn ignore_page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, 
             row_hover(cv, ix, grp, rr, h);
             app_icon(cv, rr, &r.app.exe, rows);
             let on = c.ignore_apps.iter().any(|x| x.eq_ignore_ascii_case(&r.app.exe));
-            let sub = if r.running { r.app.exe.clone() } else { format!("{} · не запущено", r.app.exe) };
+            let sub = if r.running { r.app.exe.clone() } else { tf!("{} · не запущено", r.app.exe) };
             texts(cv, rr, &r.app.name, &sub, SWITCH_W + 26.0, theme::TEXT3);
             draw_switch(cv, rr.right() - SWITCH_W - 16.0, rr.cy(), if on { 1.0 } else { 0.0 }, ix.press_v(h).max(0.0), false);
             if live {
@@ -1131,9 +1132,9 @@ fn ignore_page(cv: &Canvas, ix: &mut Interact<Hit>, tu: &TbUi, state: &UiState, 
     y += 10.0;
     let extra = c.ignore_classes.len() + c.ignore_titles.len();
     if extra > 0 {
-        y += note(cv, &format!("И ещё {extra} по классу или заголовку — в config.json."), x, y, w);
+        y += note(cv, &tf!("И ещё {} по классу или заголовку — в config.json.", extra), x, y, w);
     } else {
-        y += note(cv, "Классы и заголовки окон — в config.json.", x, y, w);
+        y += note(cv, tr("Классы и заголовки окон — в config.json."), x, y, w);
     }
     y + 20.0
 }

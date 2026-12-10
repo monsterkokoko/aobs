@@ -1,6 +1,10 @@
 //! The tray popup: a small iOS Control-Center style card that springs out of
 //! the tray icon. Big "hide on screen share" tile, settings, the switches
 //! the user pinned (see `ui::pins`), quit.
+//!
+//! A click on a number standing in the tray on its own (`stat_tray`)
+//! opens a smaller card from it: that number, «Очистить память» under the
+//! memory's, and «Убрать из трея».
 
 use crate::ui::anim::{lerp, Anim};
 use crate::ui::gfx::{self, rgba, theme, Align, Canvas, Gfx, Weight, R};
@@ -23,6 +27,21 @@ fn card_h(n: usize) -> f32 {
     TOP + POP_ROW * (n + 2) as f32 + BOTTOM
 }
 
+/// The card of one tray number: its row, the memory's cleaning, «remove».
+fn stat_h(pin: Pin) -> f32 {
+    12.0 + POP_ROW * stat_rows(pin).len() as f32 + 12.0
+}
+
+/// The rows of a tray number's card under the number itself.
+fn stat_rows(pin: Pin) -> Vec<Hit> {
+    let mut v = vec![Hit::Card];
+    if pin == Pin::stat(crate::sysstats::Stat::Ram) {
+        v.push(Hit::Pin(Pin::PurgeRam));
+    }
+    v.push(Hit::Remove);
+    v
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Hit {
     Card,
@@ -31,6 +50,8 @@ enum Hit {
     /// A pinned switch.
     Pin(Pin),
     Quit,
+    /// Take the tray number this card is about out of the tray.
+    Remove,
 }
 
 pub struct Popup {
@@ -47,15 +68,29 @@ pub struct Popup {
     dirty: bool,
     /// The numbers last painted (charges, sensors): repaint when they change.
     info: String,
+    /// The card of one tray number (`pins` holds just it).
+    stat: Option<Pin>,
 }
 
 impl Popup {
     pub fn open(g: &Gfx, icon: win::Rect, state: &UiState) -> Option<Self> {
+        Self::open_with(g, icon, state, None)
+    }
+
+    /// The card of a number standing in the tray on its own.
+    pub fn open_stat(g: &Gfx, icon: win::Rect, pin: Pin, state: &UiState) -> Option<Self> {
+        Self::open_with(g, icon, state, Some(pin))
+    }
+
+    fn open_with(g: &Gfx, icon: win::Rect, state: &UiState, stat: Option<Pin>) -> Option<Self> {
         let (icx, icy) = (icon.x + icon.w / 2, icon.y + icon.h / 2);
         let mon = window::monitor_at(icx, icy);
         let s = mon.scale;
         let wk = mon.work;
-        let card_h = card_h(state.pins.len());
+        let card_h = match stat {
+            Some(p) => stat_h(p),
+            None => card_h(state.pins.len()),
+        };
         let (cw, ch) = ((CW * s) as i32, (card_h * s) as i32);
         let gap = (10.0 * s) as i32;
 
@@ -109,12 +144,16 @@ impl Popup {
             ix: Interact::default(),
             show: Anim::new(0.0, 0.30, 0.82),
             on: Anim::new(if state.enabled { 1.0 } else { 0.0 }, 0.34, 0.8),
-            pins: state.pins.iter().map(|&p| (p, Anim::new(if p.value(state) { 1.0 } else { 0.0 }, 0.34, 0.8))).collect(),
+            pins: match stat {
+                Some(p) => vec![(p, Anim::new(0.0, 0.34, 0.8))],
+                None => state.pins.iter().map(|&p| (p, Anim::new(if p.value(state) { 1.0 } else { 0.0 }, 0.34, 0.8))).collect(),
+            },
             ch: card_h,
             closing: false,
             from_bottom,
             dirty: true,
             info: String::new(),
+            stat,
         };
         p.show.set(1.0);
         // First frame before showing, so it never flashes empty.
@@ -177,6 +216,11 @@ impl Popup {
                     }
                     // Profiles: switch and stay, the row shows the new one.
                     Some(Hit::Pin(Pin::Profile)) => r.actions.push(UiAction::NextProfile),
+                    // Cleaning: stay, the row shows how much it freed.
+                    Some(Hit::Pin(Pin::PurgeRam)) => {
+                        r.actions.push(UiAction::PurgeRam);
+                        self.dirty = true;
+                    }
                     Some(Hit::Pin(p)) if p.is_info() => {}
                     Some(Hit::Pin(p)) if p.available(state) && p.is_button() => {
                         r.actions.extend(p.action(true, state));
@@ -199,6 +243,13 @@ impl Popup {
                         r.actions.push(UiAction::Quit);
                         self.close();
                     }
+                    Some(Hit::Remove) => {
+                        if let Some(p) = self.stat {
+                            let ids = state.tray_icons.iter().filter(|&&q| q != p).map(|q| q.id()).collect();
+                            r.actions.push(UiAction::SetTrayIcons(ids));
+                        }
+                        self.close();
+                    }
                     _ => {}
                 },
                 Ev::Key(0x1B) => self.close(),
@@ -214,7 +265,7 @@ impl Popup {
             self.win.set_click_through(!inside);
             let hand = match self.ix.hover {
                 Some(Hit::Pin(p)) => !p.is_info(),
-                h => matches!(h, Some(Hit::Tile | Hit::Settings | Hit::Quit)),
+                h => matches!(h, Some(Hit::Tile | Hit::Settings | Hit::Quit | Hit::Remove)),
             };
             self.win.set_hand_cursor(hand);
         }
@@ -240,6 +291,7 @@ impl Popup {
                 }
                 None => format!("{:?}", p.charge(state)),
             })
+            .chain(crate::memclean::badge())
             .collect();
         if info != self.info {
             self.info = info;
@@ -264,6 +316,9 @@ impl Popup {
     }
 
     fn paint(&mut self, g: &Gfx, state: &UiState) {
+        if let Some(p) = self.stat {
+            return self.paint_stat(g, state, p);
+        }
         let card = self.card();
         let show = self.show.v;
         let alpha = show.clamp(0.0, 1.0);
@@ -274,15 +329,15 @@ impl Popup {
         let pin_rows: Vec<(Pin, f32)> = self.pins.iter().map(|(p, a)| (*p, a.v)).collect();
         let ix = &mut self.ix;
         let tile_sub = if state.enabled && !state.protecting {
-            "Включится во время звонка".to_string()
+            crate::i18n::tr("Включится во время звонка").to_string()
         } else if state.enabled {
             if state.hidden > 0 {
-                format!("Под завесой {} {}", state.hidden, plural(state.hidden, "окно", "окна", "окон"))
+                tf!("Под завесой {} {}", state.hidden, plural(state.hidden, "окно", "окна", "окон"))
             } else {
-                "Включено".to_string()
+                crate::i18n::tr("Включено").to_string()
             }
         } else {
-            "Выключено — всё видно".to_string()
+            crate::i18n::tr("Выключено — всё видно").to_string()
         };
         self.win.draw(g, |cv: &Canvas| {
             let bounds = R::new(card.x - 24.0, card.y - 24.0, card.w + 48.0, card.h + 56.0); // + shadow
@@ -304,6 +359,7 @@ impl Popup {
                 (true, true, false) => "Скрываю на демонстрации",
                 (true, false, _) => "Сплю — жду звонка или стрима",
             };
+            let status = crate::i18n::tr(status);
             // Live dot.
             let dot_c = if state.protecting {
                 theme::ACCENT
@@ -351,6 +407,51 @@ impl Popup {
                 if !info {
                     ix.hit(row, h);
                 }
+            }
+
+            cv.end_anim();
+        });
+        self.ix.end_frame();
+    }
+
+    /// The card of one tray number: its row (name, number, meter) and
+    /// «Убрать из трея» under it.
+    fn paint_stat(&mut self, g: &Gfx, state: &UiState, pin: Pin) {
+        let card = self.card();
+        let show = self.show.v;
+        let alpha = show.clamp(0.0, 1.0);
+        let scale = lerp(0.94, 1.0, show);
+        let oy = if self.from_bottom { card.bottom() } else { card.y };
+        let dy = (1.0 - show) * if self.from_bottom { 8.0 } else { -8.0 };
+        let ix = &mut self.ix;
+        self.win.draw(g, |cv: &Canvas| {
+            let bounds = R::new(card.x - 24.0, card.y - 24.0, card.w + 48.0, card.h + 56.0);
+            cv.begin_anim(bounds, scale, card.cx(), oy, 0.0, dy, alpha);
+            cv.shadow(card, RAD, 22.0, 8.0, 0.55);
+            cv.fill_rrect(card, RAD, theme::BG_POP);
+            cv.stroke_rrect(card.inset(0.5, 0.5), RAD - 0.5, theme::HAIRLINE, 1.0);
+            ix.hit(card, Hit::Card);
+
+            let rows = stat_rows(pin);
+            let grp = R::new(card.x + 12.0, card.y + 12.0, CW - 24.0, POP_ROW * rows.len() as f32);
+            cv.fill_rrect(grp, 16.0, theme::CELL);
+            let row = R::new(grp.x, grp.y, grp.w, POP_ROW);
+            pins::tray_row(cv, row, pin, 0.0, 0.0, state);
+
+            for (i, h) in rows.iter().copied().enumerate().skip(1) {
+                let row = R::new(grp.x, grp.y + POP_ROW * i as f32, grp.w, POP_ROW);
+                let (hv, pv) = (ix.hover_v(h), ix.press_v(h).max(0.0));
+                if hv + pv > 0.001 {
+                    cv.push_layer(1.0, Some((grp, 16.0)));
+                    cv.fill_rect(R::new(row.x, row.y - 0.5, row.w, row.h + 0.5), rgba(1.0, 1.0, 1.0, 0.05 * hv + 0.06 * pv));
+                    cv.pop_layer();
+                }
+                pins::group_sep(cv, grp, row.y);
+                match h {
+                    Hit::Pin(p) => pins::tray_row(cv, row, p, 0.0, pv, state),
+                    _ => pins::fixed_row(cv, row, Fixed::RemoveFromTray),
+                }
+                ix.hit(row, h);
             }
 
             cv.end_anim();

@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::i18n::tr;
+
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Performance::{
@@ -61,13 +63,13 @@ impl Stat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Stat::Cpu => "Процессор",
-            Stat::Ram => "Память",
-            Stat::Gpu => "Видеокарта",
-            Stat::Disk => "Диск",
-            Stat::Net => "Сеть",
-            Stat::CpuTemp => "Температура процессора",
-            Stat::GpuTemp => "Температура видеокарты",
+            Stat::Cpu => tr("Процессор"),
+            Stat::Ram => tr("Память"),
+            Stat::Gpu => tr("Видеокарта"),
+            Stat::Disk => tr("Диск"),
+            Stat::Net => tr("Сеть"),
+            Stat::CpuTemp => tr("Температура процессора"),
+            Stat::GpuTemp => tr("Температура видеокарты"),
         }
     }
 
@@ -161,7 +163,7 @@ impl Stats {
         Some(match s {
             Stat::Ram => {
                 let (pct, used, total) = self.ram?;
-                format!("{}% · {} из {} ГБ", pct.round(), gb(used), gb(total))
+                tf!("{}% · {} из {} ГБ", pct.round(), gb(used), gb(total))
             }
             Stat::Net => {
                 let (d, u) = self.net?;
@@ -173,15 +175,24 @@ impl Stats {
 }
 
 fn gb(b: u64) -> String {
-    format!("{:.1}", b as f64 / (1u64 << 30) as f64).replace('.', ",")
+    comma(format!("{:.1}", b as f64 / (1u64 << 30) as f64))
 }
 
 /// Bytes per second → "2,4 МБ/с", "310 КБ/с".
 pub fn rate(b: f64) -> String {
     if b >= 1e6 {
-        format!("{:.1} МБ/с", b / 1e6).replace('.', ",")
+        tf!("{} МБ/с", comma(format!("{:.1}", b / 1e6)))
     } else {
-        format!("{} КБ/с", (b / 1e3).round())
+        tf!("{} КБ/с", (b / 1e3).round())
+    }
+}
+
+/// A decimal comma, as Russian and Ukrainian write it; English keeps the point.
+pub fn comma(s: String) -> String {
+    if crate::i18n::get() == crate::i18n::Lang::En {
+        s
+    } else {
+        s.replace('.', ",")
     }
 }
 

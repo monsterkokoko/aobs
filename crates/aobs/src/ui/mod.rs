@@ -77,6 +77,9 @@ pub struct UiState {
     /// The cursor crosses monitors at the same real height (config
     /// `cursor_physical`).
     pub cursor_physical: bool,
+    /// Two monitors or more now or once (config `monitors_seen`): the
+    /// monitors page and its switches are shown.
+    pub monitors_seen: bool,
     /// The edge between monitors holds the cursor (config `cursor_edge`).
     pub cursor_edge: bool,
     /// Starts with Windows.
@@ -146,6 +149,8 @@ pub enum UiAction {
     SetCursorEdge(bool),
     /// Start with Windows.
     SetAutostart(bool),
+    /// Interface language: "ru" | "en" | "uk".
+    SetLang(String),
     /// The tray popup's pinned switches, in order (`pins::Pin::id`).
     SetPins(Vec<String>),
     /// The numbers shown as tray icons of their own, in order (`Pin::id`).
@@ -154,6 +159,8 @@ pub enum UiAction {
     RememberPath { exe: String, path: String },
     /// Open the ruler alignment over every monitor.
     StartAlign,
+    /// Free memory (`memclean`).
+    PurgeRam,
     /// Ruler alignment closed: save these positions (id, x, y mm) or, with
     /// None, keep the old ones.
     EndAlign(Option<Vec<(String, [f32; 2])>>),
@@ -247,6 +254,8 @@ pub struct Ui {
     battery_wanted: Option<crate::island::LowBattery>,
     /// A word about the microphone waiting for the GPU.
     mic_wanted: Option<&'static str>,
+    /// A switch a key flipped, to show once the device is ready.
+    pin_wanted: Option<(pins::Pin, bool, Option<&'static str>)>,
     popup_closed_at: Option<Instant>,
     gfx: Option<gfx::Gfx>,
     /// Device being created on a worker thread (see `prewarm`).
@@ -274,6 +283,7 @@ impl Ui {
             island_wanted: false,
             battery_wanted: None,
             mic_wanted: None,
+            pin_wanted: None,
             popup_closed_at: None,
             gfx: None,
             warming: None,
@@ -341,6 +351,15 @@ impl Ui {
 
     /// Left or right click on the tray icon. `icon` = icon rect, physical px.
     pub fn tray_clicked(&mut self, icon: win::Rect, state: &UiState) {
+        self.open_popup(icon, state, None);
+    }
+
+    /// A click on a number standing in the tray on its own: its card.
+    pub fn stat_clicked(&mut self, icon: win::Rect, pin: pins::Pin, state: &UiState) {
+        self.open_popup(icon, state, Some(pin));
+    }
+
+    fn open_popup(&mut self, icon: win::Rect, state: &UiState, stat: Option<pins::Pin>) {
         if self.popup.as_ref().is_some_and(|p| !p.is_closing()) {
             self.popup.as_mut().unwrap().close();
             return;
@@ -350,7 +369,10 @@ impl Ui {
             return;
         }
         let Some(g) = self.gfx() else { return };
-        let p = Popup::open(g, icon, state);
+        let p = match stat {
+            Some(pin) => Popup::open_stat(g, icon, pin, state),
+            None => Popup::open(g, icon, state),
+        };
         self.popup = p;
         self.last = Instant::now();
         self.animating = true;
@@ -444,6 +466,23 @@ impl Ui {
         self.animating = true;
     }
 
+    /// A key flipped a switch (`on`: where it is now; `note`: why it
+    /// couldn't): the island shows it.
+    pub fn show_pin(&mut self, pin: pins::Pin, on: bool, note: Option<&'static str>, state: &UiState) {
+        if self.gfx.is_none() {
+            self.prewarm();
+            self.pin_wanted = Some((pin, on, note));
+            return;
+        }
+        let g = self.gfx.as_ref().unwrap();
+        match self.island.as_mut() {
+            Some(i) => i.show_pin(g, pin, on, note, state),
+            None => self.island = Island::new_pin(g, pin, on, note, state),
+        }
+        self.last = Instant::now();
+        self.animating = true;
+    }
+
     /// Process input, animate, paint. Call once per loop iteration.
     pub fn tick(&mut self, state: &UiState, notches: &[NotchInfo]) -> Vec<UiAction> {
         let now = Instant::now();
@@ -478,9 +517,13 @@ impl Ui {
             if let Some(m) = self.mic_wanted.take() {
                 self.show_mic(m);
             }
+            if let Some((p, on, note)) = self.pin_wanted.take() {
+                self.show_pin(p, on, note, state);
+            }
         }
         // The agent notch comes out when there's something to tell.
-        if self.agent_island.is_none() && !state.agents.view.is_empty() {
+        let shown = state.agents.shown();
+        if self.agent_island.is_none() && !shown.is_empty() {
             if self.gfx.is_none() {
                 self.prewarm();
             } else {
@@ -491,7 +534,7 @@ impl Ui {
         let mut animating = false;
 
         if let Some(a) = self.agent_island.as_mut() {
-            let r = a.tick(g, dt, &state.agents.view, &state.agents.cfg);
+            let r = a.tick(g, dt, &shown, &state.agents.cfg);
             animating |= r.animating;
             out.extend(r.actions);
             if r.done {

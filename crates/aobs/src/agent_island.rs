@@ -4,16 +4,19 @@
 //! Something new springs it open, bright, for a few seconds: a question
 //! with "Разрешить" / "Нет", a finished turn, a message. Then it folds into
 //! a small tab with Claude's spark, moving as in Claude Desktop while Claude
-//! works (the aobs eye for the other agents), the tab glows amber while a
+//! works (Codex's cloud, its outline turning and wobbling, for Codex, the
+//! aobs eye for the others), the tab glows amber while a
 //! question waits, a dot tells of something unread. Hover the tab for the
 //! whole list; a click on a line opens that session. With "hide" on, the
-//! tab is there only under the cursor. Never takes focus. Shown on the
-//! stream like any window.
+//! tab is there only under the cursor. A right click on the open card puts
+//! it away while the cursor stays where the card was (to reach what's
+//! behind it). Never takes focus. Shown on the stream like any window.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use crate::agents::{Agent, ItemView, Kind, View, Working};
+use crate::i18n::tr;
 use crate::ui::anim::{lerp, ramp, Anim};
 use crate::ui::gfx::{self, rgba, theme, Align, Canvas, Color, Gfx, Weight, R};
 use crate::ui::interact::Interact;
@@ -85,9 +88,12 @@ pub fn logo_app(cv: &Canvas, r: R, a: Agent, app: &str) {
     cv.text(&ch.to_uppercase().to_string(), R::new(bx - 6.0, by - 7.0, 12.0, 13.0), 9.0, Weight::Bold, theme::WHITE, Align::Center);
 }
 
+/// The session's name (the logo already tells which agent), else
 /// "Claude" or "Claude Personal".
-fn who(a: Agent, app: &str) -> String {
-    if app.is_empty() {
+fn who(a: Agent, app: &str, title: &str) -> String {
+    if !title.is_empty() {
+        title.to_string()
+    } else if app.is_empty() {
         a.name().to_string()
     } else {
         format!("{} {app}", a.name())
@@ -145,6 +151,13 @@ pub fn glyph_hover(cv: &Canvas, r: R) {
     }
 }
 
+/// "Show while they work": a spinner's open ring with its moving head.
+pub fn glyph_work(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.stroke_ellipse(x, y, 7.0, 7.0, rgba(1.0, 1.0, 1.0, 0.3), 2.0);
+    cv.arc(x, y, 7.0, -90.0, 120.0, theme::WHITE, 2.2);
+}
+
 /// "Answer in the notch": a tick in a speech bubble.
 pub fn glyph_answer(cv: &Canvas, r: R) {
     let (x, y) = (r.cx(), r.cy());
@@ -172,6 +185,15 @@ enum Mode {
     List,
 }
 
+/// Put away by a right click: hidden while the cursor stays where the
+/// card was, back as usual once it has left.
+#[derive(Clone, Copy)]
+struct Snooze {
+    /// The card's place (window logical px) with a margin.
+    area: R,
+    since: Instant,
+}
+
 #[derive(Clone)]
 enum Line {
     Item(ItemView),
@@ -188,6 +210,9 @@ pub struct AgentIsland {
     appear: Anim,
     /// The folded tab shown (0 while hidden until hovered).
     peek: Anim,
+    /// The tab's spark or eye: shown only while folded (so opening grows
+    /// straight into the card, never through a small tab with the logo).
+    tab: Anim,
     /// What the last paint showed of the moving spark and the clock: a
     /// new frame is painted only when it changes.
     shown_frame: (usize, usize, u32),
@@ -206,6 +231,7 @@ pub struct AgentIsland {
     t: f32,
     lines: Vec<Line>,
     dirty: bool,
+    snooze: Option<Snooze>,
 }
 
 /// The top middle of the monitor under the cursor.
@@ -221,8 +247,24 @@ fn unread(v: &View) -> Option<Agent> {
     v.items.iter().find(|i| !matches!(i.kind, Kind::Ask { live: true, .. })).map(|i| i.agent)
 }
 
+/// The agents at work, one each (Claude first): each gets its own sign in
+/// the tab, so one agent's work never hides another's.
+fn workers(v: &View) -> Vec<Agent> {
+    let mut out = Vec::new();
+    for a in [Agent::Claude, Agent::Codex, Agent::Other] {
+        if v.working.iter().any(|w| w.agent == a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// Room for each sign past the first in the tab.
+const SIGN_W: f32 = 26.0;
+
 fn rest_w(v: &View) -> f32 {
-    REST_W + if unread(v).is_some() { DOT_W } else { 0.0 }
+    let extra = if v.asking() { 0 } else { workers(v).len().saturating_sub(1) };
+    REST_W + if unread(v).is_some() { DOT_W } else { 0.0 } + extra as f32 * SIGN_W
 }
 
 impl AgentIsland {
@@ -242,6 +284,7 @@ impl AgentIsland {
             content: Anim::new(0.0, 0.28, 1.0),
             appear: Anim::new(0.0, 0.3, 1.0),
             peek: Anim::new(1.0, 0.24, 1.0),
+            tab: Anim::new(0.0, 0.14, 1.0),
             shown_frame: (usize::MAX, 0, 0),
             flare: Anim::new(0.0, 0.5, 1.0),
             mode: Mode::Rest,
@@ -254,6 +297,7 @@ impl AgentIsland {
             t: 0.0,
             lines: Vec::new(),
             dirty: true,
+            snooze: None,
         })
     }
 
@@ -292,14 +336,32 @@ impl AgentIsland {
         let now = Instant::now();
         let calm = crate::config::perf();
         self.t += dt;
+        let (cx, cy) = window::cursor();
+        let rc = self.win.rect;
+        let inside = cx >= rc.x && cx < rc.x + rc.w && cy >= rc.y && cy < rc.y + rc.h;
+        let local = self.win.cursor_local();
+        let rbutton = unsafe {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RBUTTON};
+            GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+        };
+        // Put away: back once the cursor has left the card's place.
+        if let Some(s) = self.snooze {
+            let away = !inside || !s.area.contains(local);
+            if away && !rbutton && now - s.since >= Duration::from_millis(600) {
+                self.snooze = None;
+            }
+        }
 
         // Something new: open with it (a live question beats the rest).
+        // Put away, it waits for the cursor to leave the card's place.
         let fresh: Vec<&ItemView> = v.items.iter().filter(|i| !self.known.contains(&i.id)).collect();
         let pick = fresh.iter().find(|i| matches!(i.kind, Kind::Ask { live: true, .. })).or(fresh.iter().max_by_key(|i| i.id)).map(|i| i.id);
         let ids: HashSet<u64> = v.items.iter().map(|i| i.id).collect();
-        self.known.retain(|id| ids.contains(id));
-        self.known.extend(ids.iter().copied());
-        if let Some(id) = pick {
+        if self.snooze.is_none() {
+            self.known.retain(|id| ids.contains(id));
+            self.known.extend(ids.iter().copied());
+        }
+        if let (Some(id), None) = (pick, self.snooze) {
             if !matches!(self.mode, Mode::List) && !(self.hovered && matches!(self.mode, Mode::Burst(_))) {
                 let folded = !self.win.is_visible() || self.h.v < REST_H + 6.0;
                 if folded {
@@ -323,7 +385,6 @@ impl AgentIsland {
         }
 
         // Hover: poll the cursor.
-        let local = self.win.cursor_local();
         let zone = match self.mode {
             // Hidden: a wider strip along the edge to find it by.
             Mode::Rest if cfg.hover => R::new(NW * 0.5 - 90.0, 0.0, 180.0, REST_H + 4.0),
@@ -333,9 +394,6 @@ impl AgentIsland {
                 R::new(i.x - 16.0, 0.0, i.w + 32.0, i.h + 14.0)
             }
         };
-        let (cx, cy) = window::cursor();
-        let rc = self.win.rect;
-        let inside = cx >= rc.x && cx < rc.x + rc.w && cy >= rc.y && cy < rc.y + rc.h;
         let in_zone = self.win.is_visible() && self.appear.to > 0.5 && inside && zone.contains(local);
         if in_zone {
             self.leave_at = None;
@@ -387,18 +445,20 @@ impl AgentIsland {
             self.w.set(rest_w(v));
             self.h.set(REST_H);
             self.content.set(0.0);
+            self.tab.set(1.0);
         } else {
             let (w, h) = self.open_size(lines.len());
             self.w.set(w);
             self.h.set(h);
             self.content.set(1.0);
+            self.tab.set(0.0);
         }
         // Keep what's leaving on screen while it shrinks.
         if !lines.is_empty() {
             self.lines = lines;
         }
         let gone = v.is_empty() && self.mode == Mode::Rest;
-        if gone {
+        if gone || self.snooze.is_some() {
             self.appear.set(0.0);
         } else {
             self.appear.set(1.0);
@@ -409,9 +469,12 @@ impl AgentIsland {
             }
         }
 
-        // Clicks only on the open island; everything else falls through.
+        // Clicks only on the open island; everything else falls through
+        // (just put away, not before the right button is let go: its
+        // release would open a menu in the window behind).
         let on_island = self.mode != Mode::Rest && inside && self.island().contains(local);
-        self.win.set_click_through(!on_island);
+        let catch = on_island || (self.snooze.is_some() && rbutton && inside);
+        self.win.set_click_through(!catch);
         self.win.set_hand_cursor(on_island && self.ix.hover.is_some());
         for ev in self.win.events() {
             match ev {
@@ -419,6 +482,17 @@ impl AgentIsland {
                 Ev::Leave => self.ix.on_leave(),
                 Ev::Down(x, y) => {
                     self.ix.on_down(x, y);
+                }
+                // Put the open card away, to reach what's behind it.
+                Ev::RDown(..) if on_island => {
+                    let i = self.island();
+                    self.snooze = Some(Snooze { area: R::new(i.x - 16.0, 0.0, i.w + 32.0, i.h + 14.0), since: now });
+                    self.mode = Mode::Rest;
+                    self.hovered = false;
+                    self.enter_at = None;
+                    self.leave_at = None;
+                    self.list_since = None;
+                    self.ix.on_leave();
                 }
                 Ev::Up(x, y) => match self.ix.on_up(x, y) {
                     Some(Hit::Allow(id)) => r.actions.push(UiAction::AgentAnswer { id, allow: true }),
@@ -434,9 +508,9 @@ impl AgentIsland {
             self.ix.on_leave();
         }
 
-        // Hidden until hovered: only the folded, quiet tab hides (a
-        // question waiting keeps it out).
-        let tab_out = !cfg.hover || self.mode != Mode::Rest || self.hovered || in_zone || v.asking();
+        // Hidden until hovered: the folded tab hides, agents at work or
+        // not (only a question waiting keeps it out); the top edge shows it.
+        let tab_out = self.snooze.is_none() && (!cfg.hover || self.mode != Mode::Rest || self.hovered || in_zone || v.asking());
         self.peek.set(if tab_out { 1.0 } else { 0.0 });
 
         let mut moving = false;
@@ -445,6 +519,7 @@ impl AgentIsland {
         moving |= self.content.step(dt);
         moving |= self.appear.step(dt);
         moving |= self.peek.step(dt);
+        moving |= self.tab.step(dt);
         moving |= self.flare.step(dt);
         moving |= self.ix.step(dt);
         let seen = self.peek.v > 0.01 || self.mode != Mode::Rest;
@@ -471,7 +546,7 @@ impl AgentIsland {
             self.win.hide();
             r.done = true;
         }
-        r.animating = moving || (!calm && (self.hovered || in_zone || (seen && claude && !v.working.is_empty())));
+        r.animating = moving || (!calm && (self.hovered || in_zone || (seen && !v.working.is_empty())));
         r
     }
 
@@ -484,12 +559,13 @@ impl AgentIsland {
         let t = self.t;
         let calm = crate::config::perf();
         let asking = v.asking();
-        let work_tint = v.working.first().map(|w| tint(w.agent));
-        let claude_works = v.working.iter().any(|w| w.agent == Agent::Claude);
+        let workers = workers(v);
         // Whose tab it is: Claude's spark if Claude is in it at all.
         let asker = v.items.iter().find(|i| matches!(i.kind, Kind::Ask { live: true, .. })).map(|i| i.agent);
-        let claude_here = claude_works || v.items.iter().any(|i| i.agent == Agent::Claude);
+        let claude_here = workers.contains(&Agent::Claude) || v.items.iter().any(|i| i.agent == Agent::Claude);
         let dot = unread(v);
+        let folded = self.tab.c01();
+        let tab = folded * (1.0 - ramp(open, 0.0, 0.35));
         let lines = self.lines.clone();
         let ix = &mut self.ix;
 
@@ -506,30 +582,40 @@ impl AgentIsland {
             };
             let rest_c = rgba(0.045, 0.045, 0.055, 0.96);
             cv.fill_path(&geom, gfx::mix(rest_c, rgba(0.03, 0.03, 0.04, 0.985), open));
-            // A question waits: the tab glows amber, gently pulsing.
+            // A question waits: the folded tab glows amber, gently pulsing.
             if asking {
                 let pulse = if calm { 0.8 } else { 0.62 + 0.3 * (t * 3.2).sin() };
-                cv.fill_path(&geom, gfx::with_a(AMBER, pulse * (1.0 - open)));
+                cv.fill_path(&geom, gfx::with_a(AMBER, pulse * (1.0 - open) * folded));
             }
             cv.stroke_path(&geom, rgba(1.0, 1.0, 1.0, lerp(0.13, 0.07, open)), 1.0);
 
             // The tab: Claude's spark (moving while it works) or the eye, the dot.
-            let tab = 1.0 - ramp(open, 0.0, 0.35);
             if tab > 0.01 {
                 let ex = isl.cx() - if dot.is_some() { DOT_W * 0.5 } else { 0.0 };
                 let ey = isl.cy() + 0.5;
                 let spark = R::new(ex - 8.5, ey - 8.5, 17.0, 17.0);
                 if asking && asker == Some(Agent::Claude) {
                     claude_waiting(cv, spark, t, calm, gfx::with_a(theme::WHITE, tab));
+                } else if asking && asker == Some(Agent::Codex) {
+                    crate::codex_mark::waiting(cv, R::new(ex - 8.5, ey - 8.5, 17.0, 17.0), t, calm, gfx::with_a(theme::WHITE, tab));
                 } else if asking {
                     cv.eye(ex, ey, 23.0, 1.0, Some([1.0, 1.0, 1.0]), tab);
-                } else if claude_works {
-                    // Claude at work: its own spinner where the eye was.
-                    let c = tint(Agent::Claude);
-                    claude_working(cv, R::new(ex - 8.5, ey - 8.5, 17.0, 17.0), t, calm, gfx::with_a(c, tab));
-                } else if let Some(c) = work_tint {
-                    let o = if calm { 0.8 } else { 0.55 + 0.4 * (0.5 + 0.5 * (t * 2.4).sin()) };
-                    cv.eye(ex, ey, 23.0, o, Some([c.r, c.g, c.b]), tab);
+                } else if !workers.is_empty() {
+                    // Each agent at work side by side: Claude's own spinner,
+                    // Codex's cloud, the others' eye in their colour.
+                    let x0 = ex - (workers.len() - 1) as f32 * SIGN_W * 0.5;
+                    for (k, &a) in workers.iter().enumerate() {
+                        let x = x0 + k as f32 * SIGN_W;
+                        let c = tint(a);
+                        if a == Agent::Claude {
+                            claude_working(cv, R::new(x - 8.5, ey - 8.5, 17.0, 17.0), t, calm, gfx::with_a(c, tab));
+                        } else if a == Agent::Codex {
+                            crate::codex_mark::working(cv, R::new(x - 8.5, ey - 8.5, 17.0, 17.0), t, calm, gfx::with_a(c, c.a * tab));
+                        } else {
+                            let o = if calm { 0.8 } else { 0.55 + 0.4 * (0.5 + 0.5 * (t * 2.4 + k as f32).sin()) };
+                            cv.eye(x, ey, 23.0, o, Some([c.r, c.g, c.b]), tab);
+                        }
+                    }
                 } else if claude_here {
                     claude_waiting(cv, spark, t, calm, gfx::with_a(theme::TEXT2, theme::TEXT2.a * tab));
                 } else {
@@ -556,7 +642,8 @@ impl AgentIsland {
                 let slide = (1.0 - content) * -6.0;
                 for (k, l) in lines.iter().enumerate() {
                     let row = R::new(isl.x + 8.0, isl.y + PAD_T + k as f32 * ROW_H + slide, isl.w - 16.0, ROW_H);
-                    if row.bottom() > isl.bottom() + 2.0 {
+                    // Rows the card hasn't grown to yet are clipped by its shape.
+                    if row.y > isl.bottom() {
                         break;
                     }
                     if k > 0 {
@@ -573,11 +660,12 @@ impl AgentIsland {
     }
 
     /// Debug (`--render-agents`): settle in `mode` (0 rest, 1 burst of the
-    /// first item, 2 list) and paint into a PNG.
+    /// first item, 2 list, 3 that burst a third of the way out of nothing)
+    /// and paint into a PNG.
     pub fn debug_snapshot(&mut self, g: &Gfx, v: &View, mode: u8, path: std::path::PathBuf) {
         self.known = v.items.iter().map(|i| i.id).collect();
         self.mode = match (mode, v.items.first()) {
-            (1, Some(i)) => Mode::Burst(i.id),
+            (1 | 3, Some(i)) => Mode::Burst(i.id),
             (2, _) => Mode::List,
             _ => Mode::Rest,
         };
@@ -586,8 +674,13 @@ impl AgentIsland {
         let set = |a: &mut Anim, x: f32| *a = Anim::new(x, 0.3, 1.0);
         set(&mut self.w, w);
         set(&mut self.h, h);
+        if mode == 3 {
+            set(&mut self.w, lerp(REST_W * 0.6, w, 0.35));
+            set(&mut self.h, lerp(4.0, h, 0.35));
+        }
         set(&mut self.content, if self.mode == Mode::Rest { 0.0 } else { 1.0 });
         set(&mut self.appear, 1.0);
+        set(&mut self.tab, if self.mode == Mode::Rest { 1.0 } else { 0.0 });
         set(&mut self.flare, 0.4);
         self.t = 0.5;
         self.win.snapshot = Some(path);
@@ -598,7 +691,7 @@ impl AgentIsland {
 fn mins(secs: f32) -> String {
     let s = secs as u32;
     if s < 60 {
-        format!("{s} с")
+        tf!("{} с", s)
     } else {
         format!("{}:{:02}", s / 60, s % 60)
     }
@@ -609,7 +702,7 @@ fn paint_line(cv: &Canvas, ix: &mut Interact<Hit>, l: &Line, row: R, t: f32, cal
     let tx = well.right() + 12.0;
     match l {
         Line::More(n) => {
-            cv.text(&format!("Ещё {n}"), row, 12.5, Weight::Regular, theme::TEXT3, Align::Center);
+            cv.text(&tf!("Ещё {}", n), row, 12.5, Weight::Regular, theme::TEXT3, Align::Center);
         }
         Line::Work(w) => {
             let hh = Hit::Work(w.key);
@@ -622,8 +715,8 @@ fn paint_line(cv: &Canvas, ix: &mut Interact<Hit>, l: &Line, row: R, t: f32, cal
             }
             logo_app(cv, well, w.agent, &w.app);
             let tw = row.right() - 40.0 - tx;
-            cv.text(&format!("{} · {}", who(w.agent, &w.app), w.project), R::new(tx, row.y + 8.0, tw, 16.0), 11.5, Weight::Regular, theme::TEXT3, Align::Left);
-            cv.text(&format!("Работает · {}", mins(w.secs)), R::new(tx, row.y + 25.0, tw, 20.0), 13.5, Weight::Semibold, theme::TEXT, Align::Left);
+            cv.text(&format!("{} · {}", who(w.agent, &w.app, &w.title), w.project), R::new(tx, row.y + 8.0, tw, 16.0), 11.5, Weight::Regular, theme::TEXT3, Align::Left);
+            cv.text(&tf!("Работает · {}", mins(w.secs)), R::new(tx, row.y + 25.0, tw, 20.0), 13.5, Weight::Semibold, theme::TEXT, Align::Left);
             let (sx, sy) = (row.right() - 20.0, row.cy());
             if w.agent == Agent::Claude {
                 claude_working(cv, R::new(sx - 11.0, sy - 11.0, 22.0, 22.0), t, calm, tint(Agent::Claude));
@@ -649,22 +742,24 @@ fn paint_line(cv: &Canvas, ix: &mut Interact<Hit>, l: &Line, row: R, t: f32, cal
             }
             let (small, big) = match &i.kind {
                 Kind::Ask { tool, what, live } => (
-                    if *live { "просит разрешения".to_string() } else { "ждёт ответа в окне".to_string() },
+                    if *live { tr("просит разрешения").to_string() } else { tr("ждёт ответа в окне").to_string() },
                     if what.is_empty() { crate::agents::tool_word(tool) } else { format!("{}: {}", crate::agents::tool_word(tool), what) },
                 ),
-                Kind::Done { text } => ("закончил".to_string(), text.clone()),
-                Kind::Say { title, text } => (if title.is_empty() { "пишет".to_string() } else { title.clone() }, text.clone()),
+                // Our own «Готово» / «Остановился с ошибкой» get translated;
+                // the agent's own words come back as they are.
+                Kind::Done { text } => (tr("закончил").to_string(), tr(text).to_string()),
+                Kind::Say { title, text } => (if title.is_empty() { tr("пишет").to_string() } else { title.clone() }, text.clone()),
             };
-            let name = who(i.agent, &i.app);
+            let name = who(i.agent, &i.app, &i.title);
             let head = if i.project.is_empty() { format!("{name} · {small}") } else { format!("{name} · {} · {small}", i.project) };
             // Buttons on the right of a live question.
             let mut right = row.right() - 8.0;
             if live_ask {
                 let bh = 30.0;
-                let yes = "Разрешить";
+                let yes = tr("Разрешить");
                 let yw = cv.measure(yes, 13.0, Weight::Semibold) + 26.0;
                 let yr = R::new(right - yw, row.cy() - bh * 0.5, yw, bh);
-                let no = "Нет";
+                let no = tr("Нет");
                 let nw = cv.measure(no, 13.0, Weight::Semibold) + 26.0;
                 let nr = R::new(yr.x - 8.0 - nw, yr.y, nw, bh);
                 for (r, label, h, accent) in [(yr, yes, Hit::Allow(i.id), true), (nr, no, Hit::Deny(i.id), false)] {

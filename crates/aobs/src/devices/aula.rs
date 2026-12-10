@@ -17,7 +17,7 @@ use super::hid;
 pub const VID: u16 = 0x1A2C;
 pub const PID: u16 = 0x9407;
 
-/// Light modes, (command value, name), in the app's order. 1 (custom) and
+/// Light modes, (command value, name: `tr` it to show), in the app's order. 1 (custom) and
 /// 21 (music) need streaming, and 3 barely reacts to presses, so they're
 /// not offered.
 pub const MODES: [(u8, &str); 19] = [
@@ -45,8 +45,9 @@ pub const MODES: [(u8, &str); 19] = [
 /// The board's own default (what it shows out of the box).
 pub const DEFAULT_MODE: u8 = 4;
 
+/// The mode's name in the interface's language.
 pub fn mode_name(m: u8) -> &'static str {
-    MODES.iter().find(|x| x.0 == m).map_or("Свой режим", |x| x.1)
+    crate::i18n::tr(MODES.iter().find(|x| x.0 == m).map_or("Свой режим", |x| x.1))
 }
 
 /// The effect `step` places from `cur` (+1 next, -1 previous), in the

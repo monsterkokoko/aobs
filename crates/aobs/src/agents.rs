@@ -12,7 +12,7 @@
 //! The hub (main thread) keeps what the notch shows: questions waiting for
 //! an answer, finished turns, messages, and which agents are working.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -91,6 +91,8 @@ pub struct ItemView {
     pub app: String,
     /// The project folder's name.
     pub project: String,
+    /// The session's name in the agent ("" not known).
+    pub title: String,
     pub kind: Kind,
     /// Seconds since it came.
     pub age: f32,
@@ -105,6 +107,8 @@ pub struct Working {
     pub agent: Agent,
     pub app: String,
     pub project: String,
+    /// The session's name in the agent ("" not known).
+    pub title: String,
     /// Seconds since the turn started.
     pub secs: f32,
 }
@@ -132,11 +136,23 @@ impl View {
 pub struct State {
     pub claude: Option<bool>,
     pub codex: Option<bool>,
+    /// Codex has our hooks but the user hasn't approved them there yet.
+    pub codex_review: bool,
     pub cfg: crate::config::AgentsCfg,
     pub view: View,
 }
 
 impl State {
+    /// What the notch shows: without "show while they work", no working
+    /// sessions.
+    pub fn shown(&self) -> std::borrow::Cow<'_, View> {
+        if self.cfg.work || self.view.working.is_empty() {
+            std::borrow::Cow::Borrowed(&self.view)
+        } else {
+            std::borrow::Cow::Owned(View { items: self.view.items.clone(), working: Vec::new() })
+        }
+    }
+
     /// The agent's switch: hooks in place and listened to.
     pub fn on(&self, a: Agent) -> bool {
         let installed = match a {
@@ -333,7 +349,13 @@ fn app_label() -> String {
     if std::env::var("CLAUDE_CODE_ENTRYPOINT").as_deref() != Ok("claude-desktop") {
         return String::new();
     }
-    let exe = std::env::var("CLAUDE_CODE_EXECPATH").unwrap_or_default();
+    // Newer Claude Code no longer sets CLAUDE_CODE_EXECPATH: then the
+    // agent process's own exe tells.
+    let exe = std::env::var("CLAUDE_CODE_EXECPATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| crate::apps::process_path(agent_pid()))
+        .unwrap_or_default();
     label_of(&exe)
 }
 
@@ -385,7 +407,9 @@ pub fn hook_main(agent: &str) -> i32 {
     let Ok(hook) = serde_json::from_str::<Value>(input.trim()) else { return 0 };
     let event = hook.get("hook_event_name").and_then(Value::as_str).unwrap_or("").to_string();
     // Tool calls come often and fast: no window lookup for them.
-    let hwnd = if matches!(event.as_str(), "PreToolUse" | "PostToolUse" | "PostToolUseFailure") { 0 } else { agent_window() };    // Only what the notch uses travels (tool output can be huge).
+    let tool_event = matches!(event.as_str(), "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied");
+    let hwnd = if tool_event { 0 } else { agent_window() };
+    // Only what the notch uses travels (tool output can be huge).
     let mut slim = serde_json::Map::new();
     for k in [
         "hook_event_name",
@@ -400,6 +424,7 @@ pub fn hook_main(agent: &str) -> i32 {
         "source",
         "reason",
         "agent_id",
+        "permission_mode",
     ] {
         if let Some(v) = hook.get(k) {
             slim.insert(k.into(), v.clone());
@@ -407,11 +432,12 @@ pub fn hook_main(agent: &str) -> i32 {
     }
     // The agent's process (to see whether a tool call has started): told
     // once a turn is enough.
-    let tool_event = matches!(event.as_str(), "PreToolUse" | "PostToolUse" | "PostToolUseFailure");
     let pid = if tool_event { 0 } else { agent_pid() };
+    // The session's name (a renamed session gets it on its next turn).
+    let title = if tool_event { String::new() } else { session_title(agent, &hook) };
     let msg = json!({
         "kind": "hook", "agent": agent.id(), "ts": now_ms(), "hwnd": hwnd, "hook": Value::Object(slim),
-        "host": host_session(), "app": app_label(), "pid": pid,
+        "host": host_session(), "app": app_label(), "pid": pid, "title": title,
     });
     let answer = exchange(&msg, event == "PermissionRequest");
     match event.as_str() {
@@ -438,6 +464,43 @@ pub fn hook_main(agent: &str) -> i32 {
         _ => {}
     }
     0
+}
+
+/// The session's name as the agent shows it: Claude Code keeps it in the
+/// transcript (`custom-title`, the newest wins), Codex in its
+/// `session_index.jsonl` (by thread id). "" when there's none.
+fn session_title(agent: Agent, hook: &Value) -> String {
+    let s = |k: &str| hook.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (path, key, id) = match agent {
+        Agent::Claude => (PathBuf::from(s("transcript_path")), "customTitle", String::new()),
+        Agent::Codex => match codex_hooks() {
+            Some(h) => (h.with_file_name("session_index.jsonl"), "thread_name", s("session_id")),
+            None => return String::new(),
+        },
+        Agent::Other => return String::new(),
+    };
+    let Ok(f) = File::open(&path) else { return String::new() };
+    title_in(BufReader::new(f), key, &id)
+}
+
+/// The last `key` in a JSON-lines file (of the line whose "id" is `id`,
+/// when given). Lines without the key aren't parsed.
+fn title_in(r: impl BufRead, key: &str, id: &str) -> String {
+    let needle = format!("\"{key}\"");
+    let mut out = String::new();
+    for line in r.lines().map_while(Result::ok) {
+        if !line.contains(&needle) || (!id.is_empty() && !line.contains(id)) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if !id.is_empty() && v.get("id").and_then(Value::as_str) != Some(id) {
+            continue;
+        }
+        if let Some(t) = v.get(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+            out = t.trim().to_string();
+        }
+    }
+    out
 }
 
 /// Send one message to the running aobs; with `wait`, read the user's
@@ -480,7 +543,7 @@ pub fn say_main(args: &[String]) -> i32 {
         }
     }
     if text.trim().is_empty() {
-        eprintln!("aobs --say \"текст\" [--title \"заголовок\"]");
+        eprintln!("{}", crate::i18n::tr("aobs --say \"текст\" [--title \"заголовок\"]"));
         return 2;
     }
     let agent = agent.unwrap_or_else(|| {
@@ -503,7 +566,7 @@ pub fn say_main(args: &[String]) -> i32 {
             0
         }
         None => {
-            eprintln!("aobs не запущен");
+            eprintln!("{}", crate::i18n::tr("aobs не запущен"));
             1
         }
     }
@@ -528,6 +591,10 @@ struct Item {
     deadline: Option<Instant>,
     /// tool + input, to tell which question a tool call answered.
     tool_key: String,
+    /// A live question about a shell command: the hook's time (ms). Once
+    /// the agent starts a shell after it, the person answered in the
+    /// agent's window (the hook isn't told, nor are we).
+    shell_ts: Option<u64>,
 }
 
 /// A tool call announced (PreToolUse) and not done yet. Some asks never
@@ -539,7 +606,8 @@ struct Pending {
     what: String,
     /// Hook time of the announcement (ms).
     ts: u64,
-    due: Instant,
+    /// None: never guessed (only a real dialog makes it a question).
+    due: Option<Instant>,
     /// A shell command: started once the agent has a new child process.
     shell: bool,
 }
@@ -558,6 +626,11 @@ struct Session {
     /// (async hooks may come out of order).
     stopped_ts: u64,
     pending: Vec<Pending>,
+    /// Tool calls that ended lately (key, hook time): their announcement
+    /// may come after the end (async hooks), and then it's no question.
+    finished: Vec<(String, u64)>,
+    /// The session's name in the agent ("" not known yet).
+    title: String,
 }
 
 /// How long a tool call may go unstarted before it counts as waiting for
@@ -571,6 +644,18 @@ fn guess_after(tool: &str) -> Option<(f32, bool)> {
     }
 }
 
+/// Whether the person can be asked about this call in this permission
+/// mode. In auto mode a call may sit in the safety check for a minute
+/// without asking anyone: no guessing there (a real dialog still comes
+/// as a `permission_prompt` notification).
+fn may_ask(mode: &str, tool: &str) -> bool {
+    match mode {
+        "auto" | "dontAsk" | "bypassPermissions" => false,
+        "acceptEdits" => !matches!(tool, "Edit" | "MultiEdit" | "Write" | "NotebookEdit"),
+        _ => true,
+    }
+}
+
 fn key_hash(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -580,9 +665,24 @@ fn key_hash(s: &str) -> u64 {
 
 /// `pid` has a child (other than our own hooks) started after `ts` (ms).
 fn started_child(pid: u32, ts: u64) -> bool {
+    started(pid, ts, |exe| !exe.eq_ignore_ascii_case("aobs.exe") && !exe.eq_ignore_ascii_case("conhost.exe"))
+}
+
+/// What the agent runs a command in (Claude Code: bash for Bash, cmd then
+/// powershell for PowerShell).
+fn is_shell_exe(exe: &str) -> bool {
+    ["bash.exe", "sh.exe", "cmd.exe", "powershell.exe", "pwsh.exe"].iter().any(|s| exe.eq_ignore_ascii_case(s))
+}
+
+/// A shell tool: it shows by its process once it runs.
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "Bash" | "PowerShell" | "shell" | "exec_command" | "local_shell")
+}
+
+fn started(pid: u32, ts: u64, take: impl Fn(&str) -> bool) -> bool {
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    processes().iter().filter(|p| p.1 == pid && !p.2.eq_ignore_ascii_case("aobs.exe") && !p.2.eq_ignore_ascii_case("conhost.exe")).any(|p| unsafe {
+    processes().iter().filter(|p| p.1 == pid && take(&p.2)).any(|p| unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, p.0) else { return false };
         let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
@@ -592,11 +692,17 @@ fn started_child(pid: u32, ts: u64) -> bool {
     })
 }
 
+/// How often a live question about a command looks whether the command
+/// already runs (answered in the agent's window).
+const RUN_LOOK: Duration = Duration::from_millis(700);
+
 #[derive(Default)]
 pub struct Hub {
     items: Vec<Item>,
     sessions: HashMap<String, Session>,
     next_id: u64,
+    /// The next look at the agents' processes for live command questions.
+    run_look: Option<Instant>,
 }
 
 fn project_of(cwd: &str) -> String {
@@ -637,6 +743,11 @@ fn tool_what(tool: &str, input: &Value) -> String {
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "Read" => file(s("file_path")),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
+        // The apps (or the site) it wants.
+        t if is_access(t) => match input.get("apps").and_then(Value::as_array) {
+            Some(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+            None => [s("url"), s("site"), s("domain"), s("reason")].into_iter().find(|v| !v.is_empty()).unwrap_or_default(),
+        },
         // Its first question.
         "AskUserQuestion" => input
             .get("questions")
@@ -670,15 +781,29 @@ pub fn is_question(tool: &str) -> bool {
     matches!(tool, "AskUserQuestion" | "request_user_input")
 }
 
+/// A request for access to apps or sites (computer use, the browser): the
+/// person picks what to grant in the app's own dialog, which shows only
+/// once the call goes on. A yes from the notch would answer the call, not
+/// that dialog.
+pub fn is_access(tool: &str) -> bool {
+    tool.starts_with("mcp__") && tool.rsplit("__").next().is_some_and(|t| t.ends_with("request_access"))
+}
+
+/// Answered in the agent's own window only (the notch calls there).
+fn window_only(tool: &str) -> bool {
+    is_question(tool) || is_access(tool)
+}
+
 /// A tool's name for people.
 pub fn tool_word(tool: &str) -> String {
     match tool {
-        t if is_question(t) => "Вопрос".into(),
-        "Bash" | "PowerShell" | "shell" | "exec_command" | "local_shell" => "Команда".into(),
-        "Edit" | "MultiEdit" | "apply_patch" | "NotebookEdit" => "Правка".into(),
-        "Write" => "Новый файл".into(),
-        "Read" => "Чтение".into(),
-        "WebFetch" | "WebSearch" => "Интернет".into(),
+        t if is_question(t) => crate::i18n::tr("Вопрос").into(),
+        t if is_access(t) => crate::i18n::tr("Доступ").into(),
+        "Bash" | "PowerShell" | "shell" | "exec_command" | "local_shell" => crate::i18n::tr("Команда").into(),
+        "Edit" | "MultiEdit" | "apply_patch" | "NotebookEdit" => crate::i18n::tr("Правка").into(),
+        "Write" => crate::i18n::tr("Новый файл").into(),
+        "Read" => crate::i18n::tr("Чтение").into(),
+        "WebFetch" | "WebSearch" => crate::i18n::tr("Интернет").into(),
         t if t.starts_with("mcp__") => t.rsplit("__").next().unwrap_or(t).replace('_', " "),
         t => t.to_string(),
     }
@@ -702,6 +827,7 @@ impl Hub {
             token: 0,
             deadline: None,
             tool_key: String::new(),
+            shell_ts: None,
         });
         self.items.last_mut().unwrap()
     }
@@ -736,7 +862,7 @@ impl Hub {
             let mut k = 0;
             while k < x.pending.len() {
                 let p = &x.pending[k];
-                if now < p.due {
+                if p.due.is_none_or(|d| now < d) {
                     k += 1;
                     continue;
                 }
@@ -810,6 +936,7 @@ impl Hub {
             "hook" => {
                 if !cfg.listens(agent) {
                     // Switched off: the agent asks in its own window.
+                    crate::applog::line(&format!("agents: {} switched off, event ignored", agent.id()));
                     if let Some(r) = inc.reply {
                         let _ = r.send(None);
                     }
@@ -817,6 +944,11 @@ impl Hub {
                 }
                 let h = m.get("hook").cloned().unwrap_or(Value::Null);
                 let ev = s(&h, "hook_event_name");
+                // Turn and session events (not every tool call): enough to
+                // tell afterwards whether an agent's hooks reach aobs.
+                if !matches!(ev.as_str(), "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
+                    crate::applog::line(&format!("agents: {} {ev}", agent.id()));
+                }
                 let sid = format!("{}:{}", agent.id(), s(&h, "session_id"));
                 let project = project_of(&s(&h, "cwd"));
                 let pid = m.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
@@ -832,6 +964,8 @@ impl Hub {
                     last_seen: now,
                     stopped_ts: 0,
                     pending: Vec::new(),
+                    finished: Vec::new(),
+                    title: String::new(),
                 });
                 sess.last_seen = now;
                 if !project.is_empty() {
@@ -842,6 +976,10 @@ impl Hub {
                 }
                 if pid != 0 {
                     sess.pid = pid;
+                }
+                let title = one_line(&s(m, "title"), 48);
+                if !title.is_empty() {
+                    sess.title = title;
                 }
                 if !host.is_empty() {
                     sess.host = host.clone();
@@ -874,12 +1012,16 @@ impl Hub {
                         if ts >= stopped_ts {
                             work(true, &mut self.sessions);
                             let tool = s(&h, "tool_name");
-                            if let (Some((after, shell)), Some(x)) = (guess_after(&tool), self.sessions.get_mut(&sid)) {
-                                if !x.pending.iter().any(|p| p.key == key) {
+                            let mode = s(&h, "permission_mode");
+                            let guessed = guess_after(&tool).filter(|_| may_ask(&mode, &tool));
+                            if let (false, Some(x)) = (tool.is_empty(), self.sessions.get_mut(&sid)) {
+                                let ended = x.finished.iter().any(|(k, t)| *k == key && *t >= ts);
+                                if !ended && !x.pending.iter().any(|p| p.key == key) {
                                     let what = tool_what(&tool, h.get("tool_input").unwrap_or(&Value::Null));
                                     // The hook came a moment after the call: count from its time.
                                     let late = Duration::from_millis(now_ms().saturating_sub(ts).min(5_000));
-                                    let due = (now + Duration::from_secs_f32(after)).checked_sub(late).unwrap_or(now);
+                                    let due = guessed.map(|(after, _)| (now + Duration::from_secs_f32(after)).checked_sub(late).unwrap_or(now));
+                                    let shell = guessed.is_some_and(|g| g.1);
                                     x.pending.push(Pending { key: key.clone(), tool, what, ts, due, shell });
                                 }
                             }
@@ -888,6 +1030,11 @@ impl Hub {
                     "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
                         self.settle(&sid, Some(&key));
                         self.unpend(&sid, Some(&key));
+                        if let Some(x) = self.sessions.get_mut(&sid) {
+                            x.finished.push((key.clone(), ts));
+                            let extra = x.finished.len().saturating_sub(32);
+                            x.finished.drain(..extra);
+                        }
                         if ts >= stopped_ts {
                             work(true, &mut self.sessions);
                         }
@@ -898,17 +1045,29 @@ impl Hub {
                         self.unpend(&sid, Some(&key));
                         let tool = s(&h, "tool_name");
                         let what = tool_what(&tool, h.get("tool_input").unwrap_or(&Value::Null));
-                        // A question with choices isn't a yes/no: it's answered
-                        // in the agent's window (the notch only calls).
-                        let live = cfg.answer && inc.reply.is_some() && !is_question(&tool);
+                        // Codex gives this hook the call's input a little
+                        // differently than PreToolUse (so another key): a
+                        // guess for the same tool and text is this question.
+                        let same = |t: &str, w: &str| t == tool && w == what;
+                        self.items.retain(|i| !(i.session == sid && matches!(&i.kind, Kind::Ask { tool: t, what: w, live: false } if same(t, w))));
+                        if let Some(x) = self.sessions.get_mut(&sid) {
+                            x.pending.retain(|p| !same(&p.tool, &p.what));
+                        }
+                        crate::applog::line(&format!("agents: {} asks for {tool}", agent.id()));
+                        // A question with choices or a request for access isn't
+                        // a yes/no: it's answered in the agent's window (the
+                        // notch only calls).
+                        let live = cfg.answer && inc.reply.is_some() && !window_only(&tool);
                         let wait = Duration::from_secs_f32(cfg.wait.clamp(10.0, 590.0));
                         let reply = inc.reply;
+                        let shell = is_shell_tool(&tool);
                         let it = self.add(agent, project, sid.clone(), Kind::Ask { tool, what, live }, hwnd);
                         it.tool_key = key;
                         it.token = inc.token;
                         if live {
                             it.reply = reply;
                             it.deadline = Some(now + wait);
+                            it.shell_ts = shell.then_some(ts);
                         } else if let Some(r) = reply {
                             let _ = r.send(None);
                         }
@@ -916,6 +1075,18 @@ impl Hub {
                     }
                     "Notification" => {
                         let t = s(&h, "notification_type");
+                        if t == "permission_prompt" && !self.items.iter().any(|i| i.session == sid && matches!(i.kind, Kind::Ask { .. })) {
+                            // The agent really asks (the window's dialog is up):
+                            // its newest unfinished call is the question.
+                            let p = self.sessions.get_mut(&sid).and_then(|x| {
+                                let k = (0..x.pending.len()).max_by_key(|&k| x.pending[k].ts)?;
+                                Some(x.pending.remove(k))
+                            });
+                            if let Some(p) = p {
+                                let it = self.add(agent, project.clone(), sid.clone(), Kind::Ask { tool: p.tool, what: p.what, live: false }, hwnd);
+                                it.tool_key = p.key;
+                            }
+                        }
                         let shown = matches!(
                             t.as_str(),
                             "elicitation_dialog" | "elicitation_url_dialog" | "agent_needs_input" | "auth_storage_failure"
@@ -935,6 +1106,7 @@ impl Hub {
                         self.settle(&sid, None);
                         self.unpend(&sid, None);
                         work(false, &mut self.sessions);
+                        // Ours stay in Russian here: the notch translates them as it draws.
                         let text = if ev == "StopFailure" {
                             "Остановился с ошибкой".to_string()
                         } else {
@@ -965,6 +1137,7 @@ impl Hub {
     fn expire(&mut self, _cfg: &crate::config::AgentsCfg) -> bool {
         let now = Instant::now();
         let mut changed = self.guess(now);
+        changed |= self.answered_elsewhere(now);
         for i in self.items.iter_mut() {
             if let Kind::Ask { live, .. } = &mut i.kind {
                 if *live && i.deadline.is_some_and(|d| now >= d) {
@@ -991,10 +1164,48 @@ impl Hub {
         changed | (n != self.sessions.len())
     }
 
-    /// When the hub next needs a look (a question's time running out).
+    /// Live questions about a command the person already answered in the
+    /// agent's window (the command runs) leave the notch. Returns true if
+    /// any did.
+    fn answered_elsewhere(&mut self, now: Instant) -> bool {
+        if !self.items.iter().any(|i| i.shell_ts.is_some() && i.reply.is_some()) {
+            self.run_look = None;
+            return false;
+        }
+        if self.run_look.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.run_look = Some(now + RUN_LOOK);
+        let sessions = &self.sessions;
+        let ran: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|i| i.reply.is_some())
+            .filter_map(|i| {
+                let ts = i.shell_ts?;
+                let pid = sessions.get(&i.session).map_or(0, |x| x.pid);
+                // Hooks of the same moment may start shells too: a second
+                // later only the person's answer could.
+                (pid != 0 && started(pid, ts + 1_000, is_shell_exe)).then_some(i.id)
+            })
+            .collect();
+        for id in &ran {
+            if let Some(p) = self.items.iter().position(|i| i.id == *id) {
+                let mut it = self.items.remove(p);
+                if let Some(r) = it.reply.take() {
+                    let _ = r.send(None);
+                }
+                crate::applog::line(&format!("agents: {} answered in its window", it.agent.id()));
+            }
+        }
+        !ran.is_empty()
+    }
+
+    /// When the hub next needs a look (a question's time running out, a
+    /// command question's next look at the processes).
     pub fn wake_at(&self) -> Option<Instant> {
-        let pend = self.sessions.values().flat_map(|x| x.pending.iter().map(|p| p.due));
-        self.items.iter().filter_map(|i| i.deadline).chain(pend).min()
+        let pend = self.sessions.values().flat_map(|x| x.pending.iter().filter_map(|p| p.due));
+        self.items.iter().filter_map(|i| i.deadline).chain(pend).chain(self.run_look).min()
     }
 
     pub fn view(&self) -> View {
@@ -1007,6 +1218,7 @@ impl Hub {
                 agent: i.agent,
                 app: i.app.clone(),
                 project: i.project.clone(),
+                title: self.sessions.get(&i.session).map(|x| x.title.clone()).unwrap_or_default(),
                 kind: i.kind.clone(),
                 age: (now - i.at).as_secs_f32(),
                 left: match (i.deadline, &i.kind) {
@@ -1028,7 +1240,7 @@ impl Hub {
             .sessions
             .iter()
             .filter_map(|(sid, x)| {
-                x.working.map(|t| Working { key: key_hash(sid), agent: x.agent, app: x.app.clone(), project: x.project.clone(), secs: (now - t).as_secs_f32() })
+                x.working.map(|t| Working { key: key_hash(sid), agent: x.agent, app: x.app.clone(), project: x.project.clone(), title: x.title.clone(), secs: (now - t).as_secs_f32() })
             })
             .collect();
         working.sort_by(|a, b| b.secs.total_cmp(&a.secs));
@@ -1077,8 +1289,8 @@ impl Hub {
         let (tx, rx) = mpsc::channel();
         a.reply = Some(tx);
         std::mem::forget(rx);
-        self.add(Agent::Codex, "site".into(), "x:2".into(), Kind::Done { text: "Сделал форму входа, тесты проходят".into() }, 0);
-        self.add(Agent::Claude, "notes".into(), "say:claude".into(), Kind::Say { title: String::new(), text: "Глянь на экран: открыл окно настроек".into() }, 0).app = "Personal".into();
+        self.add(Agent::Codex, "site".into(), "x:2".into(), Kind::Done { text: crate::i18n::tr("Сделал форму входа, тесты проходят").into() }, 0);
+        self.add(Agent::Claude, "notes".into(), "say:claude".into(), Kind::Say { title: String::new(), text: crate::i18n::tr("Глянь на экран: открыл окно настроек").into() }, 0).app = "Personal".into();
         let now = Instant::now();
         self.sessions.insert(
             "c:1".into(),
@@ -1093,6 +1305,8 @@ impl Hub {
                 last_seen: now,
                 stopped_ts: 0,
                 pending: Vec::new(),
+                finished: Vec::new(),
+                title: String::new(),
             },
         );
         self.sessions.insert(
@@ -1108,6 +1322,25 @@ impl Hub {
                 last_seen: now,
                 stopped_ts: 0,
                 pending: Vec::new(),
+                finished: Vec::new(),
+                title: String::new(),
+            },
+        );
+        self.sessions.insert(
+            "x:4".into(),
+            Session {
+                agent: Agent::Codex,
+                app: String::new(),
+                project: "site".into(),
+                host: String::new(),
+                hwnd: 0,
+                pid: 0,
+                working: Some(now - Duration::from_secs(41)),
+                last_seen: now,
+                stopped_ts: 0,
+                pending: Vec::new(),
+                finished: Vec::new(),
+                title: String::new(),
             },
         );
     }
@@ -1135,14 +1368,35 @@ fn open(hwnd: isize, host: &str) {
     }
     let Some(args) = command_line(crate::win::window_pid(hwnd)).map(|c| split_args(&c)) else { return };
     let Some(exe) = args.first().filter(|e| e.to_ascii_lowercase().ends_with(".exe")) else { return };
-    let mut cmd = std::process::Command::new(exe);
-    if let Some(d) = args.iter().find(|a| a.starts_with("--user-data-dir=")) {
-        cmd.arg(d);
-    }
-    cmd.arg(format!("claude://claude.ai/epitaxy/{host}"));
-    match cmd.spawn() {
-        Ok(_) => {}
-        Err(e) => crate::applog::line(&format!("agents: session link not opened ({e})")),
+    let link = format!("claude://claude.ai/epitaxy/{host}");
+    let data_dir = args.iter().find(|a| a.starts_with("--user-data-dir=")).cloned();
+    // The link never goes through Windows: claude:// may belong to a profile
+    // picker there, and it would ask again for a window we already know.
+    let mut cmd = if exe.to_ascii_lowercase().contains(r"\windowsapps\") {
+        // The Store app's exe can't be started by its path (access denied);
+        // its execution alias can. Without a data dir it would land in the
+        // default profile, so name the default one too.
+        let alias = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join(r"Microsoft\WindowsApps\claude-desktop.exe"));
+        let mut cmd = std::process::Command::new(alias.filter(|a| a.exists()).unwrap_or_else(|| exe.into()));
+        match data_dir {
+            Some(d) => cmd.arg(d),
+            None => match std::env::var_os("APPDATA") {
+                Some(a) => cmd.arg(format!("--user-data-dir={}", std::path::Path::new(&a).join("Claude").display())),
+                None => &mut cmd,
+            },
+        };
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(d) = data_dir {
+            cmd.arg(d);
+        }
+        cmd
+    };
+    cmd.arg(&link);
+    if let Err(e) = cmd.spawn() {
+        crate::applog::line(&format!("agents: session link not opened ({e}), handed to Windows"));
+        crate::actions::shell_open(&link);
     }
 }
 
@@ -1317,6 +1571,41 @@ pub fn installed(agent: Agent) -> Option<bool> {
     Some(read_json(&p).is_some_and(|v| has_ours(&v)))
 }
 
+/// (Claude's hooks, Codex's hooks, Codex waits for the user to approve them).
+pub fn hook_states() -> (Option<bool>, Option<bool>, bool) {
+    (installed(Agent::Claude), installed(Agent::Codex), codex_unapproved())
+}
+
+/// Codex runs a new hook only once the user has approved it ("Review
+/// hooks" in the app, `/hooks` in the terminal): our hooks are in, but some
+/// event of ours has no approval in its config.toml. A hook changed since
+/// (aobs moved) shows as approved here; Codex asks for it again itself.
+pub fn codex_unapproved() -> bool {
+    let Some(hooks) = codex_hooks() else { return false };
+    if installed(Agent::Codex) != Some(true) {
+        return false;
+    }
+    let cfg = std::fs::read_to_string(hooks.with_file_name("config.toml")).unwrap_or_default();
+    unapproved_in(&cfg)
+}
+
+/// Approvals live under `hooks.state.'<…>\hooks.json:<event>:<group>:<n>'`.
+fn unapproved_in(cfg: &str) -> bool {
+    events(Agent::Codex).iter().any(|(ev, ..)| !cfg.contains(&format!("hooks.json:{}:", snake(ev))))
+}
+
+/// PreToolUse → pre_tool_use.
+fn snake(ev: &str) -> String {
+    let mut s = String::new();
+    for (i, c) in ev.chars().enumerate() {
+        if c.is_ascii_uppercase() && i > 0 {
+            s.push('_');
+        }
+        s.push(c.to_ascii_lowercase());
+    }
+    s
+}
+
 fn handler(agent: Agent, sync: bool, timeout: u32) -> Value {
     let mut h = match agent {
         // Exec form: no shell, so the path may have spaces.
@@ -1332,6 +1621,36 @@ fn handler(agent: Agent, sync: bool, timeout: u32) -> Value {
         h["async"] = json!(true);
     }
     h
+}
+
+/// Our hooks: (event, matcher, waits for the answer, timeout s).
+fn events(agent: Agent) -> Vec<(&'static str, bool, bool, u32)> {
+    let all = [
+        ("SessionStart", false, true, 10),
+        ("UserPromptSubmit", false, false, 10),
+        ("PreToolUse", true, false, 10),
+        ("PostToolUse", true, false, 10),
+        // A call that failed or was refused ends here, not in PostToolUse:
+        // without them it stays "not started" and passes for a question.
+        ("PostToolUseFailure", true, false, 10),
+        ("PermissionDenied", true, false, 10),
+        ("PermissionRequest", true, true, 600),
+        ("Notification", false, false, 10),
+        ("Stop", false, false, 10),
+        ("SessionEnd", false, false, 5),
+    ];
+    let claude_only = ["Notification", "PostToolUseFailure", "PermissionDenied"];
+    all.into_iter().filter(|e| agent == Agent::Claude || !claude_only.contains(&e.0)).collect()
+}
+
+/// Events that carry our handler.
+fn our_events(root: &Value) -> HashSet<String> {
+    let Some(hooks) = root.get("hooks").and_then(Value::as_object) else { return HashSet::new() };
+    hooks
+        .iter()
+        .filter(|(_, gs)| gs.as_array().into_iter().flatten().filter_map(|g| g.get("hooks").and_then(Value::as_array)).flatten().any(is_ours))
+        .map(|(ev, _)| ev.clone())
+        .collect()
 }
 
 /// Put our hooks in (or take them out).
@@ -1355,21 +1674,7 @@ pub fn set_installed(agent: Agent, on: bool) -> bool {
     let hooks = root["hooks"].as_object_mut().unwrap();
     strip(hooks);
     if on {
-        // (event, matcher, waits for the answer, timeout s)
-        let events: &[(&str, bool, bool, u32)] = &[
-            ("SessionStart", false, true, 10),
-            ("UserPromptSubmit", false, false, 10),
-            ("PreToolUse", true, false, 10),
-            ("PostToolUse", true, false, 10),
-            ("PermissionRequest", true, true, 600),
-            ("Notification", false, false, 10),
-            ("Stop", false, false, 10),
-            ("SessionEnd", false, false, 5),
-        ];
-        for &(ev, matcher, sync, timeout) in events {
-            if agent == Agent::Codex && ev == "Notification" {
-                continue;
-            }
+        for (ev, matcher, sync, timeout) in events(agent) {
             let mut g = json!({ "hooks": [handler(agent, sync, timeout)] });
             if matcher {
                 g["matcher"] = json!("*");
@@ -1398,7 +1703,9 @@ pub fn repoint() {
         let Some(v) = p.as_ref().and_then(read_json) else { continue };
         let Some(cmd) = our_exe(&v) else { continue };
         let want = handler(agent, true, 1)["command"].as_str().unwrap_or("").to_string();
-        if cmd != want {
+        // Moved, or written by an aobs with fewer events.
+        let have = our_events(&v);
+        if cmd != want || events(agent).iter().any(|e| !have.contains(e.0)) {
             set_installed(agent, true);
         }
     }
@@ -1423,9 +1730,70 @@ mod tests {
 
     #[test]
     fn first_line() {
-        assert_eq!(one_line("\n## Готово\n\nвсё", 50), "Готово");
+        assert_eq!(one_line("\n## Готово\n\nвсё", 50), "Готово"); // no-i18n
         assert_eq!(one_line("```rust\nfn x\n```", 50), "fn x");
         assert_eq!(one_line("abcdef", 4), "abc…");
+    }
+
+    /// A failed edit, or an end that came before its announcement, is no
+    /// question once the guess's time is up.
+    #[test]
+    fn ended_calls_are_not_guessed() {
+        let cfg = crate::config::AgentsCfg::default();
+        let mut hub = Hub::default();
+        let send = |hub: &mut Hub, ev: &str, path: &str, ts: u64| {
+            let h = json!({"hook_event_name": ev, "session_id": "g", "cwd": "C:/p/proj",
+                "tool_name": "Edit", "tool_input": {"file_path": path}});
+            hub.take(Incoming { msg: json!({"kind": "hook", "agent": "claude", "ts": ts, "hook": h}), token: 0, reply: None }, &cfg);
+        };
+        send(&mut hub, "PreToolUse", "C:/p/a.rs", 10);
+        send(&mut hub, "PostToolUseFailure", "C:/p/a.rs", 11);
+        send(&mut hub, "PostToolUse", "C:/p/b.rs", 21);
+        send(&mut hub, "PreToolUse", "C:/p/b.rs", 20);
+        assert!(!hub.guess(Instant::now() + Duration::from_secs(60)));
+        assert!(hub.view().items.is_empty());
+        // A real stall still shows.
+        send(&mut hub, "PreToolUse", "C:/p/c.rs", 30);
+        assert!(hub.guess(Instant::now() + Duration::from_secs(60)));
+    }
+
+    /// Auto mode: a slow safety check is no question; a real dialog is.
+    #[test]
+    fn auto_mode_waits_for_the_dialog() {
+        let cfg = crate::config::AgentsCfg::default();
+        let mut hub = Hub::default();
+        let send = |hub: &mut Hub, h: Value| {
+            hub.take(Incoming { msg: json!({"kind": "hook", "agent": "claude", "ts": 5, "hook": h}), token: 0, reply: None }, &cfg);
+        };
+        send(&mut hub, json!({"hook_event_name": "PreToolUse", "session_id": "a", "cwd": "C:/p/proj", "permission_mode": "auto",
+            "tool_name": "Bash", "tool_input": {"command": "sed -i x f"}}));
+        assert!(!hub.guess(Instant::now() + Duration::from_secs(600)));
+        assert!(hub.view().items.is_empty());
+        send(&mut hub, json!({"hook_event_name": "Notification", "session_id": "a", "cwd": "C:/p/proj",
+            "notification_type": "permission_prompt", "message": "Claude needs your permission"}));
+        let v = hub.view();
+        assert!(matches!(&v.items[..], [i] if matches!(&i.kind, Kind::Ask { what, live: false, .. } if what == "sed -i x f")));
+    }
+
+    /// Approved in Codex once every event of ours has an entry.
+    #[test]
+    fn codex_approval() {
+        assert_eq!(snake("PreToolUse"), "pre_tool_use");
+        assert_eq!(snake("Stop"), "stop");
+        let mut cfg = String::from("model = \"x\"\n");
+        assert!(unapproved_in(&cfg));
+        for (ev, ..) in events(Agent::Codex) {
+            cfg += &format!("[hooks.state.'C:\\Users\\u\\.codex\\hooks.json:{}:0:0']\ntrusted_hash = \"sha256:1\"\n", snake(ev));
+        }
+        assert!(!unapproved_in(&cfg));
+        assert!(unapproved_in(&cfg.replace(":stop:", ":x:")));
+    }
+
+    #[test]
+    fn claude_gets_failure_hooks() {
+        let ev: Vec<_> = events(Agent::Claude).into_iter().map(|e| e.0).collect();
+        assert!(ev.contains(&"PostToolUseFailure") && ev.contains(&"PermissionDenied"));
+        assert!(!events(Agent::Codex).iter().any(|e| e.0 == "PermissionDenied"));
     }
 
     /// A question with choices only calls: the hook gets no decision.
@@ -1435,12 +1803,53 @@ mod tests {
         let mut hub = Hub::default();
         let (tx, rx) = mpsc::channel();
         let h = json!({"hook_event_name": "PermissionRequest", "session_id": "q", "cwd": "C:/p/proj",
-            "tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Кто нажал?"}]}});
+            "tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Кто нажал?"}]}}); // no-i18n
         hub.take(Incoming { msg: json!({"kind": "hook", "agent": "claude", "ts": 1, "hook": h}), token: 3, reply: Some(tx) }, &cfg);
         assert_eq!(rx.recv().unwrap(), None);
         let v = hub.view();
         assert!(!v.asking());
-        assert!(matches!(&v.items[0].kind, Kind::Ask { what, live: false, .. } if what == "Кто нажал?"));
+        assert!(matches!(&v.items[0].kind, Kind::Ask { what, live: false, .. } if what == "Кто нажал?")); // no-i18n
+    }
+
+    /// A command question answered in the agent's window: once the agent
+    /// starts a shell, the question leaves the notch and the hook is let go.
+    #[test]
+    fn command_answered_in_window_leaves() {
+        let cfg = crate::config::AgentsCfg::default();
+        let mut hub = Hub::default();
+        let (tx, rx) = mpsc::channel();
+        let h = json!({"hook_event_name": "PermissionRequest", "session_id": "w", "cwd": "C:/p/proj",
+            "tool_name": "Bash", "tool_input": {"command": "cargo test"}});
+        // We are the agent here; the question came two seconds ago.
+        let msg = json!({"kind": "hook", "agent": "claude", "ts": now_ms() - 2_000, "pid": std::process::id(), "hook": h});
+        hub.take(Incoming { msg, token: 5, reply: Some(tx) }, &cfg);
+        assert!(hub.view().asking());
+        hub.expire(&cfg);
+        assert!(hub.view().asking(), "no shell yet");
+        let mut child = std::process::Command::new("cmd.exe").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        hub.run_look = None;
+        assert!(hub.expire(&cfg));
+        let _ = child.kill();
+        assert!(hub.view().items.is_empty());
+        assert_eq!(rx.recv().unwrap(), None);
+    }
+
+    /// Computer use's request for apps is picked in Claude's own dialog:
+    /// the notch only calls there, with the apps it wants.
+    #[test]
+    fn access_request_goes_to_the_window() {
+        let cfg = crate::config::AgentsCfg::default();
+        let mut hub = Hub::default();
+        let (tx, rx) = mpsc::channel();
+        let h = json!({"hook_event_name": "PermissionRequest", "session_id": "cu", "cwd": "C:/p/proj",
+            "tool_name": "mcp__computer-use__request_access", "tool_input": {"apps": ["Notepad", "Paint"], "reason": "x"}});
+        hub.take(Incoming { msg: json!({"kind": "hook", "agent": "claude", "ts": 1, "hook": h}), token: 4, reply: Some(tx) }, &cfg);
+        assert_eq!(rx.recv().unwrap(), None);
+        let v = hub.view();
+        assert!(!v.asking());
+        assert!(matches!(&v.items[0].kind, Kind::Ask { what, live: false, .. } if what == "Notepad, Paint"));
+        assert!(is_access("mcp__Claude_Browser__request_access"));
+        assert!(!is_access("mcp__computer-use__screenshot"));
     }
 
     /// A question over the real pipe: the hook waits, the notch answers.
@@ -1468,14 +1877,14 @@ mod tests {
         hub.answer(v.items[0].id, false);
         assert_eq!(client.join().unwrap(), Some(false));
         // A plain message needs no answer and arrives too.
-        assert_eq!(exchange(&json!({"kind": "say", "agent": "claude", "text": "привет", "cwd": r"C:\p\x"}), false), None);
+        assert_eq!(exchange(&json!({"kind": "say", "agent": "claude", "text": "привет", "cwd": r"C:\p\x"}), false), None); // no-i18n
         let t0 = Instant::now();
         while hub.view().items.is_empty() {
             assert!(t0.elapsed() < Duration::from_secs(5), "message never came");
             hub.poll(&cfg);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(hub.view().items[0].kind, Kind::Say { title: String::new(), text: "привет".into() });
+        assert_eq!(hub.view().items[0].kind, Kind::Say { title: String::new(), text: "привет".into() }); // no-i18n
     }
 
     /// Hooks go in and out of a settings file, leaving the rest as it was
@@ -1545,12 +1954,12 @@ mod tests {
         assert!(v.asking());
         hub.answer(v.items[0].id, true);
         assert_eq!(rx.recv().unwrap(), Some(true));
-        push(&mut hub, hook("Stop", json!({"last_assistant_message": "Сделал."})), 3);
+        push(&mut hub, hook("Stop", json!({"last_assistant_message": "Сделал."})), 3); // no-i18n
         // A late async PreToolUse doesn't bring "working" back.
         push(&mut hub, hook("PreToolUse", json!({})), 2);
         let v = hub.view();
         assert!(v.working.is_empty());
-        assert_eq!(v.items[0].kind, Kind::Done { text: "Сделал.".into() });
+        assert_eq!(v.items[0].kind, Kind::Done { text: "Сделал.".into() }); // no-i18n
         assert_eq!(v.items[0].project, "proj");
     }
 
@@ -1577,6 +1986,39 @@ mod tests {
         let h = json!({"hook_event_name": "Stop", "session_id": "t", "cwd": "C:\\p\\x"});
         hub.take(Incoming { msg: json!({"kind": "hook", "agent": "claude", "ts": 1, "hook": h}), token: 0, reply: None }, &off);
         assert!(hub.view().items.is_empty());
+    }
+
+    /// Codex: a guessed question, then the real one for the same call with
+    /// its input told otherwise: one question, the live one.
+    #[test]
+    fn real_question_replaces_guess() {
+        let cfg = crate::config::AgentsCfg::default();
+        let mut hub = Hub::default();
+        let pre = json!({"hook_event_name": "PreToolUse", "session_id": "s", "cwd": "C:/p/g", "tool_name": "Edit", "tool_input": {"file_path": "C:/p/g/a.rs"}});
+        hub.take(Incoming { msg: json!({"kind": "hook", "agent": "codex", "ts": now_ms(), "hook": pre}), token: 0, reply: None }, &cfg);
+        hub.guess(Instant::now() + Duration::from_secs(10));
+        assert_eq!(hub.view().items.len(), 1);
+        let ask = json!({"hook_event_name": "PermissionRequest", "session_id": "s", "cwd": "C:/p/g", "tool_name": "Edit", "tool_input": {"file_path": "C:/p/g/a.rs", "description": "x"}});
+        let (tx, _rx) = mpsc::channel();
+        hub.take(Incoming { msg: json!({"kind": "hook", "agent": "codex", "ts": now_ms(), "hook": ask}), token: 1, reply: Some(tx) }, &cfg);
+        let v = hub.view();
+        assert_eq!(v.items.len(), 1);
+        assert!(v.asking());
+    }
+
+    #[test]
+    fn session_titles() {
+        let claude = "{\"type\":\"user\"}
+{\"type\":\"custom-title\",\"customTitle\":\"Old\"}
+{\"type\":\"custom-title\",\"customTitle\":\"New name\"}
+";
+        assert_eq!(title_in(claude.as_bytes(), "customTitle", ""), "New name");
+        let codex = "{\"id\":\"a\",\"thread_name\":\"First\"}
+{\"id\":\"b\",\"thread_name\":\"Other\"}
+{\"id\":\"a\",\"thread_name\":\"Renamed\"}
+";
+        assert_eq!(title_in(codex.as_bytes(), "thread_name", "a"), "Renamed");
+        assert_eq!(title_in(codex.as_bytes(), "thread_name", "c"), "");
     }
 
     #[test]

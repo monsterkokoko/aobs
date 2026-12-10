@@ -127,7 +127,7 @@ impl StatTray {
                 None => {
                     let icon = icon(size, &w.look, light);
                     let make = |guid: Option<u128>| {
-                        let mut b = TrayIconBuilder::new().with_tooltip(&w.tip);
+                        let mut b = TrayIconBuilder::new().with_id(w.id.as_str()).with_tooltip(&w.tip);
                         if let Some(i) = icon.clone() {
                             b = b.with_icon(i);
                         }
@@ -139,7 +139,24 @@ impl StatTray {
                     // A GUID lets Windows remember where the user put it
                     // (shown or in the overflow); it belongs to one exe path,
                     // so without it if Windows refuses.
-                    let tray = make(Some(guid(&w.id))).or_else(|_| make(None));
+                    //
+                    // A run that ended without taking its icons away (killed,
+                    // crashed, rebuilt over) leaves them registered under the
+                    // same GUID, and Windows refuses it to the next run in
+                    // silence: build() still says Ok. So the old one goes
+                    // first, and an icon Windows didn't take is made again
+                    // without the GUID.
+                    let g = guid(&w.id);
+                    forget_guid(g);
+                    let tray = match make(Some(g)) {
+                        Ok(t) if t.rect().is_some() => Ok(t),
+                        Ok(t) => {
+                            drop(t);
+                            crate::applog::line(&format!("tray icon {}: refused with its GUID, made without", w.id));
+                            make(None)
+                        }
+                        Err(_) => make(None),
+                    };
                     match tray {
                         Ok(tray) => self.items.push(Item { id: w.id, tray, look: w.look, light, size, tip: w.tip }),
                         Err(e) => crate::applog::line(&format!("tray icon {}: {e}", w.id)),
@@ -147,6 +164,27 @@ impl StatTray {
                 }
             }
         }
+    }
+}
+
+impl StatTray {
+    /// One of these icons has this tray id (the pin's id).
+    pub fn has(&self, id: &str) -> bool {
+        self.items.iter().any(|it| it.id == id)
+    }
+}
+
+/// Take an icon left under this GUID by an earlier run out of the tray.
+fn forget_guid(g: u128) {
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_GUID, NIM_DELETE, NOTIFYICONDATAW};
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        uFlags: NIF_GUID,
+        guidItem: windows::core::GUID::from_u128(g),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
 }
 

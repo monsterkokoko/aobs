@@ -11,7 +11,7 @@ use crate::ui::gfx::{self, Canvas, Color, R};
 static DATA: &str = include_str!("../assets/claude-spark.json");
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Seg {
+pub(crate) enum Seg {
     Move(f32, f32),
     Line(f32, f32),
     Cubic(f32, f32, f32, f32, f32, f32),
@@ -80,7 +80,7 @@ fn subpaths(segs: &[Seg]) -> Vec<Vec<Seg>> {
 
 /// SVG path data → absolute segments (M L H V C S Q T A Z, both cases;
 /// quadratics become cubics).
-fn parse(d: &str) -> Vec<Seg> {
+pub(crate) fn parse(d: &str) -> Vec<Seg> {
     let b = d.as_bytes();
     let mut i = 0;
     let skip = |i: &mut usize| {
@@ -269,12 +269,28 @@ pub fn draw(cv: &Canvas, state: &str, frame: usize, r: R, c: Color) {
     if segs.is_empty() {
         return;
     }
+    if let Some(g) = geometry(cv, segs, r.x, r.y, r.w / 100.0) {
+        cv.fill_path(&g, c);
+    }
+}
+
+/// Parsed segments as a Direct2D path, each point mapped to
+/// `(x0 + x·k, y0 + y·k)` (non-zero fill).
+fn geometry(cv: &Canvas, segs: &[Seg], x0: f32, y0: f32, k: f32) -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    geometry_map(cv, segs, false, k, |x, y| (x0 + x * k, y0 + y * k))
+}
+
+/// Parsed segments as a Direct2D path, every point (control points too)
+/// put through `map`; arc radii scale by `k`. `evenodd` picks the fill rule.
+pub(crate) fn geometry_map(cv: &Canvas, segs: &[Seg], evenodd: bool, k: f32, map: impl Fn(f32, f32) -> (f32, f32)) -> Option<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
     use windows::Win32::Graphics::Direct2D::Common::*;
     use windows::Win32::Graphics::Direct2D::*;
-    let k = r.w / 100.0;
-    let p = |x: f32, y: f32| D2D_POINT_2F { x: r.x + x * k, y: r.y + y * k };
-    let geom = cv.path(|sink| unsafe {
-        sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+    let p = |x: f32, y: f32| {
+        let (x, y) = map(x, y);
+        D2D_POINT_2F { x, y }
+    };
+    cv.path(|sink| unsafe {
+        sink.SetFillMode(if evenodd { D2D1_FILL_MODE_ALTERNATE } else { D2D1_FILL_MODE_WINDING });
         let mut open = false;
         for sg in segs {
             match *sg {
@@ -304,10 +320,7 @@ pub fn draw(cv: &Canvas, state: &str, frame: usize, r: R, c: Color) {
         if open {
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
         }
-    });
-    if let Some(g) = geom {
-        cv.fill_path(&g, c);
-    }
+    })
 }
 
 /// Debug (`--render-agents`): every frame of every state, in rows.

@@ -98,10 +98,10 @@ pub fn format_color(c: [u8; 4]) -> String {
 
 /// What a look does, in a few words ("Прозрачная", "Акрил · 40%").
 pub fn summary(l: &TbLook) -> String {
-    let name = ACCENTS[accent_index(&l.accent)].1;
+    let name = crate::i18n::tr(ACCENTS[accent_index(&l.accent)].1);
     let a = parse_color(&l.color)[3];
     match l.accent.as_str() {
-        "normal" => "Как в Windows".into(),
+        "normal" => crate::i18n::tr("Как в Windows").into(),
         "opaque" | "clear" | "blur" => name.into(),
         _ if a == 0 => name.into(),
         _ => format!("{name} · {}%", (a as f32 / 2.55).round() as i32),

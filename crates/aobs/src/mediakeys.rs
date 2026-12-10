@@ -14,6 +14,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -80,8 +81,9 @@ impl Turn {
         Self::ALL.iter().find(|t| t.1 == s).map_or(Turn::Volume, |t| t.0)
     }
 
+    /// The name in the interface's language.
     pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| t.2)
+        Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| crate::i18n::tr(t.2))
     }
 }
 
@@ -98,8 +100,9 @@ impl Press {
         Self::ALL.iter().find(|t| t.1 == s).map_or(Press::Mute, |t| t.0)
     }
 
+    /// The name in the interface's language.
     pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| t.2)
+        Self::ALL.iter().find(|t| t.0 == self).map_or("", |t| crate::i18n::tr(t.2))
     }
 }
 
@@ -123,6 +126,9 @@ pub enum Act {
     /// Start a program, open a site, type text, play a macro: index into
     /// `KeyMap::extras`.
     Extra(u16),
+    /// Flip one of the app's switches (a tray pin): index into
+    /// `KeyMap::pins`.
+    Pin(u16),
     /// Does nothing.
     Off,
 }
@@ -178,6 +184,9 @@ pub fn act_of(r: &crate::config::Remap, cfg: &DevicesCfg) -> Option<Act> {
         _ => {
             if let Some(vk) = a.strip_prefix("tap:") {
                 Act::Tap(vk.parse().ok()?)
+            } else if a.starts_with(PIN_PRE) {
+                // Indexed by `KeyMap::of`.
+                return None;
             } else if let Some(name) = a.strip_prefix("profile:") {
                 Act::Profile(cfg.profiles.iter().position(|p| p.name == name)? as u8)
             } else {
@@ -192,27 +201,39 @@ pub fn act_of(r: &crate::config::Remap, cfg: &DevicesCfg) -> Option<Act> {
 pub struct KeyMap {
     pub turn: Turn,
     pub press: Press,
+    /// Knob steps in quick succession that switch one track (`Turn::Tracks`).
+    pub ticks: u8,
     /// (key or mouse button, what it does)
     pub binds: Vec<(u32, Act)>,
     pub extras: Vec<Arc<Extra>>,
+    /// Pin ids the binds switch (`Act::Pin`).
+    pub pins: Vec<String>,
 }
+
+/// `Remap::act` of a bind that flips a switch: "pin:<Pin::id>".
+pub const PIN_PRE: &str = "pin:";
 
 impl KeyMap {
     pub fn of(p: &Profile, cfg: &DevicesCfg) -> Self {
         let mut extras = Vec::new();
+        let mut pins: Vec<String> = Vec::new();
         let binds = p
             .remaps
             .iter()
             .filter(|r| r.from != 0)
             .filter_map(|r| {
-                if let Some(e) = Extra::of(&r.act, &cfg.macros) {
+                if let Some(e) = Extra::of(r, &cfg.macros) {
                     extras.push(Arc::new(e));
                     return Some((r.from, Act::Extra(extras.len() as u16 - 1)));
+                }
+                if let Some(id) = r.act.strip_prefix(PIN_PRE).filter(|id| !id.is_empty()) {
+                    pins.push(id.to_string());
+                    return Some((r.from, Act::Pin(pins.len() as u16 - 1)));
                 }
                 Some((r.from, act_of(r, cfg)?))
             })
             .collect();
-        Self { turn: Turn::from_id(&p.knob_turn), press: Press::from_id(&p.knob_press), binds, extras }
+        Self { turn: Turn::from_id(&p.knob_turn), press: Press::from_id(&p.knob_press), ticks: p.knob_ticks.clamp(1, MAX_TICKS), binds, extras, pins }
     }
 
     /// Changes nothing: no hook needed (headset gestures don't use it).
@@ -241,6 +262,8 @@ pub enum KeyEvent {
     Dpi(i8),
     /// DPI shift held (true) or let go.
     DpiShift(bool),
+    /// Flip a switch: index into the active `KeyMap::pins` (`pin_id`).
+    Pin(u16),
 }
 
 static MAP: RwLock<Option<KeyMap>> = RwLock::new(None);
@@ -383,11 +406,56 @@ fn press_action(p: Press) {
     }
 }
 
+/// Most knob steps a track switch can ask for (`Profile::knob_ticks`).
+pub const MAX_TICKS: u8 = 5;
+
+/// Knob steps toward a track switch.
+#[derive(Clone, Copy, Debug)]
+struct TrackRun {
+    /// The last step and its direction.
+    step: Instant,
+    cw: bool,
+    /// Steps since the run began or the track last switched.
+    count: u8,
+    /// When this run last switched a track.
+    switch: Option<Instant>,
+}
+
+static TRACK_RUN: Mutex<Option<TrackRun>> = Mutex::new(None);
+/// Steps further apart than this (or the other way) start a new run.
+const TRACK_GAP: Duration = Duration::from_millis(400);
+/// While the knob keeps turning, at most one switch per this long.
+const TRACK_EVERY: Duration = Duration::from_millis(700);
+
+/// Whether this step switches the track: `need` steps in quick succession
+/// make one switch, and one flick is one track, not a run through the
+/// whole playlist.
+fn track_step(run: &mut Option<TrackRun>, now: Instant, cw: bool, need: u8) -> bool {
+    let mut r = match *run {
+        Some(r) if r.cw == cw && now.duration_since(r.step) < TRACK_GAP => r,
+        _ => TrackRun { step: now, cw, count: 0, switch: None },
+    };
+    r.step = now;
+    r.count = r.count.saturating_add(1);
+    let go = r.count >= need.max(1) && r.switch.is_none_or(|s| now.duration_since(s) >= TRACK_EVERY);
+    if go {
+        r.count = 0;
+        r.switch = Some(now);
+    }
+    *run = Some(r);
+    go
+}
+
 /// One knob step (`cw`: clockwise, i.e. Volume Up).
-fn turn_action(t: Turn, cw: bool) {
-    match t {
+fn turn_action(map: &KeyMap, cw: bool) {
+    match map.turn {
         Turn::Volume => tap(if cw { VK_VOLUME_UP.0 } else { VK_VOLUME_DOWN.0 }),
-        Turn::Tracks => tap(if cw { VK_MEDIA_NEXT_TRACK.0 } else { VK_MEDIA_PREV_TRACK.0 }),
+        Turn::Tracks => {
+            let go = TRACK_RUN.lock().map_or(true, |mut g| track_step(&mut g, Instant::now(), cw, map.ticks));
+            if go {
+                tap(if cw { VK_MEDIA_NEXT_TRACK.0 } else { VK_MEDIA_PREV_TRACK.0 })
+            }
+        }
         Turn::Scroll => wheel(if cw { -120 } else { 120 }, false),
         Turn::Zoom => wheel(if cw { 120 } else { -120 }, true),
         Turn::Tabs => combo(VK_TAB.0, if cw { 1 } else { 3 }),
@@ -443,7 +511,7 @@ fn handle(vk: u32, down: bool, knob: bool) -> bool {
             return false;
         }
         if down {
-            turn_action(map.turn, vk == VK_VOLUME_UP.0 as u32);
+            turn_action(&map, vk == VK_VOLUME_UP.0 as u32);
         }
         return true;
     }
@@ -495,59 +563,6 @@ fn handle(vk: u32, down: bool, knob: bool) -> bool {
         return true;
     }
     false
-}
-
-/// Keys of aobs's own windows held down now, as `DOWN`.
-static OWN_DOWN: Mutex<Vec<(u32, u32, Act)>> = Mutex::new(Vec::new());
-
-/// A key that reached one of aobs's own windows (`down`: pressed, else let
-/// go). Windows doesn't call our low-level hook while they're in front, so
-/// the bind is done from here. True: it's bound (the window leaves it).
-pub fn own_key(vk: u32, down: bool) -> bool {
-    let Ok(mut own) = OWN_DOWN.lock() else { return false };
-    if let Some(i) = own.iter().position(|b| b.0 == vk) {
-        // Auto-repeat, or let go of a held one.
-        if !down {
-            let (_, from, act) = own.remove(i);
-            drop(own);
-            bind_up(from, act);
-        }
-        return true;
-    }
-    if !down {
-        return false;
-    }
-    let Some(map) = MAP.read().ok().and_then(|g| g.clone()) else { return false };
-    let find = |code: u32| map.binds.iter().find(|b| b.0 == code).map(|b| b.1);
-    // The knob (or a Mute key: here they look the same).
-    if vk == VK_VOLUME_MUTE.0 as u32 {
-        if let Some(act) = find(KNOB_PRESS) {
-            own.push((vk, KNOB_PRESS, Act::Off));
-            drop(own);
-            once(KNOB_PRESS, act, &map);
-            return true;
-        }
-        if map.press != Press::Mute {
-            own.push((vk, vk, Act::Off));
-            press_action(map.press);
-            return true;
-        }
-    }
-    let mods = live_mods();
-    let code = combo_code(vk, mods);
-    let Some((from, act)) = find(code).filter(|_| mods != 0).map(|a| (code, a)).or_else(|| find(vk).map(|a| (vk, a))) else {
-        return false;
-    };
-    if is_mouse(vk) {
-        // The window hears only the press of a mouse button.
-        drop(own);
-        once(from, act, &map);
-        return true;
-    }
-    own.push((vk, from, act));
-    drop(own);
-    act_down(from, act, &map);
-    true
 }
 
 /// Ctrl, Shift, Alt, Win held now (`key_name`'s bits).
@@ -620,6 +635,7 @@ fn act_down(from: u32, act: Act, map: &KeyMap) {
                 actions::press(from, e.clone());
             }
         }
+        Act::Pin(i) => emit(KeyEvent::Pin(i)),
         Act::Off => {}
     }
 }
@@ -643,6 +659,12 @@ pub fn bind_of(code: u32) -> Option<Act> {
     g.as_ref()?.binds.iter().find(|b| b.0 == code).map(|b| b.1)
 }
 
+/// The pin a `KeyEvent::Pin` flips, in the active key map.
+pub fn pin_id(i: u16) -> Option<String> {
+    let g = MAP.read().ok()?;
+    g.as_ref()?.pins.get(i as usize).cloned()
+}
+
 /// Do `act` of key / gesture `from` once, as a quick press and release.
 pub fn fire(from: u32, act: Act) {
     let map = MAP.read().ok().and_then(|g| g.clone()).unwrap_or_default();
@@ -661,7 +683,7 @@ pub fn passes(vk: u32) -> bool {
         return map.turn == Turn::Volume;
     }
     if vk == VK_VOLUME_MUTE.0 as u32 {
-        return map.press == Press::Mute;
+        return map.press == Press::Mute && !map.binds.iter().any(|b| b.0 == KNOB_PRESS);
     }
     !map.binds.iter().any(|b| b.0 == vk)
 }
@@ -764,7 +786,7 @@ impl Drop for KeyHook {
 /// A key's name for the settings ("F13", "Ctrl+Shift+M").
 pub fn key_name(code: u32, mods: u8) -> String {
     if code == KNOB_PRESS {
-        return "Нажатие крутилки".into();
+        return crate::i18n::tr("Нажатие крутилки").into();
     }
     let (vk, m) = split_code(code);
     let mods = mods | m;
@@ -829,7 +851,7 @@ fn vk_name(vk: u32) -> String {
         _ => "",
     };
     if !fixed.is_empty() {
-        return fixed.into();
+        return crate::i18n::tr(fixed).into();
     }
     if (0x70..=0x87).contains(&vk) {
         return format!("F{}", vk - 0x6F);
@@ -845,7 +867,7 @@ fn vk_name(vk: u32) -> String {
             return String::from_utf16_lossy(&buf[..n as usize]);
         }
     }
-    format!("Клавиша {vk}")
+    tf!("Клавиша {}", vk)
 }
 
 /// Is `vk` a modifier (Ctrl, Shift, Alt, Win)?
@@ -859,20 +881,59 @@ mod tests {
     use crate::config::Remap;
 
     #[test]
+    fn track_ticks() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut run = None;
+        // Two steps: one stray step does nothing, the second switches.
+        assert!(!track_step(&mut run, ms(0), true, 2));
+        assert!(track_step(&mut run, ms(80), true, 2));
+        // Turning on: no run through the playlist.
+        assert!(!track_step(&mut run, ms(160), true, 2));
+        assert!(!track_step(&mut run, ms(240), true, 2));
+        // A pause, then a lone step: nothing.
+        assert!(!track_step(&mut run, ms(1000), true, 2));
+        // Too slow between steps: still nothing.
+        assert!(!track_step(&mut run, ms(1500), true, 2));
+        // The other way breaks the run.
+        assert!(!track_step(&mut run, ms(1600), false, 2));
+        assert!(track_step(&mut run, ms(1650), false, 2));
+        // One step: switches at once, then once per `TRACK_EVERY`.
+        let mut run = None;
+        assert!(track_step(&mut run, ms(0), true, 1));
+        assert!(!track_step(&mut run, ms(100), true, 1));
+        assert!(!track_step(&mut run, ms(400), true, 1));
+        assert!(track_step(&mut run, ms(750), true, 1));
+        // Three steps.
+        let mut run = None;
+        assert!(!track_step(&mut run, ms(0), true, 3));
+        assert!(!track_step(&mut run, ms(50), true, 3));
+        assert!(track_step(&mut run, ms(100), true, 3));
+    }
+
+    #[test]
     fn acts_resolve() {
         let mut cfg = DevicesCfg::default();
-        cfg.profiles.push(Profile { name: "Игры".into(), ..Default::default() });
+        cfg.profiles.push(Profile { name: "Игры".into(), ..Default::default() }); // no-i18n
         let r = |act: &str| Remap { from: 5, act: act.into(), ..Default::default() };
-        assert_eq!(act_of(&r("profile:Игры"), &cfg), Some(Act::Profile(1)));
-        assert_eq!(act_of(&r("profile:Нет такого"), &cfg), None);
+        assert_eq!(act_of(&r("profile:Игры"), &cfg), Some(Act::Profile(1))); // no-i18n
+        assert_eq!(act_of(&r("profile:Нет такого"), &cfg), None); // no-i18n
         assert_eq!(act_of(&r("tap:179"), &cfg), Some(Act::Tap(179)));
         assert_eq!(act_of(&r("dpi:shift"), &cfg), Some(Act::DpiShift));
         assert_eq!(act_of(&r("light:prev"), &cfg), Some(Act::LightMode(-1)));
         assert_eq!(act_of(&r("light:up"), &cfg), Some(Act::Light(1)));
-        assert_eq!(act_of(&Remap { from: 5, to: 0x43, mods: 1, act: String::new() }, &cfg), Some(Act::Keys { vk: 0x43, mods: 1 }));
+        assert_eq!(act_of(&Remap { from: 5, to: 0x43, mods: 1, act: String::new(), ..Default::default() }, &cfg), Some(Act::Keys { vk: 0x43, mods: 1 }));
         let mut p = Profile::default();
         p.remaps.push(r("dpi:cycle"));
         let m = KeyMap::of(&p, &cfg);
         assert!(m.needs_mouse() && !m.is_plain());
+        // A switch's bind: indexed, the hook needed.
+        let mut p = Profile::default();
+        p.remaps.push(Remap { from: 0x78, act: "pin:mic_denoise".into(), ..Default::default() });
+        p.remaps.push(Remap { from: 0x79, act: "pin:".into(), ..Default::default() });
+        let m = KeyMap::of(&p, &cfg);
+        assert_eq!(m.binds, vec![(0x78, Act::Pin(0))]);
+        assert_eq!(m.pins, vec!["mic_denoise".to_string()]);
+        assert!(!m.is_plain());
     }
 }

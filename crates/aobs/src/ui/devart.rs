@@ -135,6 +135,26 @@ enum Cap {
     Dark,
 }
 
+/// The key's second legend in the interface's language: the Russian
+/// ЙЦУКЕН as drawn; Windows' Ukrainian (Enhanced) letters on the same keys
+/// (' on `, І Ї Є for Ы Ъ Э, Ґ on \ as Ukrainian keycaps print it); none
+/// in English.
+fn second(kk: &Key) -> &'static str {
+    use crate::i18n::Lang;
+    match crate::i18n::get() {
+        Lang::Ru => kk.cyr,
+        Lang::En => "",
+        Lang::Uk => match kk.vk {
+            0xC0 => "'",
+            0xDC => "Ґ",  // no-i18n
+            0x53 => "І",  // no-i18n
+            0xDD => "Ї",  // no-i18n
+            0xDE => "Є",  // no-i18n
+            _ => kk.cyr,
+        },
+    }
+}
+
 /// Top of the number row: the F row sits apart, a third of a key higher.
 const ROW1: f32 = 1.375;
 
@@ -178,7 +198,7 @@ fn f75() -> Vec<Key> {
     row(
         ROW1,
         &[
-            (1.0, "~", "Ё", 0xC0, Alpha),
+            (1.0, "~", "Ё", 0xC0, Alpha), // no-i18n
             (1.0, "1", "", 0x31, Alpha),
             (1.0, "2", "", 0x32, Alpha),
             (1.0, "3", "", 0x33, Alpha),
@@ -196,7 +216,7 @@ fn f75() -> Vec<Key> {
         ],
     );
     let q = ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "[", "]"];
-    let qc = ["Й", "Ц", "У", "К", "Е", "Н", "Г", "Ш", "Щ", "З", "Х", "Ъ"];
+    let qc = ["Й", "Ц", "У", "К", "Е", "Н", "Г", "Ш", "Щ", "З", "Х", "Ъ"]; // no-i18n
     let qv = [0x51, 0x57, 0x45, 0x52, 0x54, 0x59, 0x55, 0x49, 0x4F, 0x50, 0xDB, 0xDD];
     let mut r2: Vec<(f32, &'static str, &'static str, u32, Cap)> = vec![(1.5, "Tab", "", 0x09, Mod)];
     for i in 0..12 {
@@ -205,7 +225,7 @@ fn f75() -> Vec<Key> {
     r2.extend([(1.5, "\\", "/", 0xDC, Alpha), (1.0, "PgUp", "", 0x21, Mod)]);
     row(ROW1 + 1.0, &r2);
     let a = ["A", "S", "D", "F", "G", "H", "J", "K", "L", ";", "'"];
-    let ac = ["Ф", "Ы", "В", "А", "П", "Р", "О", "Л", "Д", "Ж", "Э"];
+    let ac = ["Ф", "Ы", "В", "А", "П", "Р", "О", "Л", "Д", "Ж", "Э"]; // no-i18n
     let av = [0x41, 0x53, 0x44, 0x46, 0x47, 0x48, 0x4A, 0x4B, 0x4C, 0xBA, 0xDE];
     let mut r3: Vec<(f32, &'static str, &'static str, u32, Cap)> = vec![(1.75, "Caps Lock", "", 0x14, Mod)];
     for i in 0..11 {
@@ -214,7 +234,7 @@ fn f75() -> Vec<Key> {
     r3.extend([(2.25, "Enter", "", 0x0D, Dark), (1.0, "PgDn", "", 0x22, Mod)]);
     row(ROW1 + 2.0, &r3);
     let z = ["Z", "X", "C", "V", "B", "N", "M", ",", ".", "/"];
-    let zc = ["Я", "Ч", "С", "М", "И", "Т", "Ь", "Б", "Ю", "."];
+    let zc = ["Я", "Ч", "С", "М", "И", "Т", "Ь", "Б", "Ю", "."]; // no-i18n
     let zv = [0x5A, 0x58, 0x43, 0x56, 0x42, 0x4E, 0x4D, 0xBC, 0xBE, 0xBF];
     let mut r4: Vec<(f32, &'static str, &'static str, u32, Cap)> = vec![(2.25, "Shift", "", 0xA0, Mod)];
     for i in 0..10 {
@@ -572,13 +592,14 @@ pub fn keyboard(cv: &Canvas, r: R, look: &KbLook) -> KbHits {
             let n = kk.top.chars().count();
             let fs = if n > 3 { m.d(0.19) } else if n > 1 { m.d(0.23) } else { m.d(0.3) };
             let weight = if kk.cap == Cap::Alpha { Weight::Bold } else { Weight::Semibold };
-            if kk.cyr.is_empty() {
+            let cyr = second(kk);
+            if cyr.is_empty() {
                 let al = if n > 3 { Align::Left } else { Align::Center };
                 let lr = if al == Align::Left { R::new(tr.x + m.d(0.1), tr.y, tr.w - m.d(0.1), tr.h) } else { tr };
                 cv.text(kk.top, lr, fs, weight, legend, al);
             } else {
                 cv.text(kk.top, R::new(tr.x + m.d(0.1), tr.y + m.d(0.02), tr.w * 0.6, tr.h * 0.5), fs, weight, legend, Align::Left);
-                cv.text(kk.cyr, R::new(tr.x, tr.y + tr.h * 0.48, tr.w - m.d(0.1), tr.h * 0.48), m.d(0.21), Weight::Regular, with_a(legend, 0.6), Align::Right);
+                cv.text(cyr, R::new(tr.x, tr.y + tr.h * 0.48, tr.w - m.d(0.1), tr.h * 0.48), m.d(0.21), Weight::Regular, with_a(legend, 0.6), Align::Right);
             }
         }
         if kk.vk != 0 && look.bound.contains(&kk.vk) {
@@ -871,7 +892,7 @@ fn full() -> Vec<Key> {
     // Main block, row by row: (width, legend, Cyrillic, virtual key, cap).
     let rows: [&[Row]; 5] = [
         &[
-            (1.0, "~", "Ё", 0xC0, Alpha),
+            (1.0, "~", "Ё", 0xC0, Alpha), // no-i18n
             (1.0, "1", "", 0x31, Alpha),
             (1.0, "2", "", 0x32, Alpha),
             (1.0, "3", "", 0x33, Alpha),
@@ -888,46 +909,46 @@ fn full() -> Vec<Key> {
         ],
         &[
             (1.5, "Tab", "", 0x09, Mod),
-            (1.0, "Q", "Й", 0x51, Alpha),
-            (1.0, "W", "Ц", 0x57, Alpha),
-            (1.0, "E", "У", 0x45, Alpha),
-            (1.0, "R", "К", 0x52, Alpha),
-            (1.0, "T", "Е", 0x54, Alpha),
-            (1.0, "Y", "Н", 0x59, Alpha),
-            (1.0, "U", "Г", 0x55, Alpha),
-            (1.0, "I", "Ш", 0x49, Alpha),
-            (1.0, "O", "Щ", 0x4F, Alpha),
-            (1.0, "P", "З", 0x50, Alpha),
-            (1.0, "[", "Х", 0xDB, Alpha),
-            (1.0, "]", "Ъ", 0xDD, Alpha),
+            (1.0, "Q", "Й", 0x51, Alpha), // no-i18n
+            (1.0, "W", "Ц", 0x57, Alpha), // no-i18n
+            (1.0, "E", "У", 0x45, Alpha), // no-i18n
+            (1.0, "R", "К", 0x52, Alpha), // no-i18n
+            (1.0, "T", "Е", 0x54, Alpha), // no-i18n
+            (1.0, "Y", "Н", 0x59, Alpha), // no-i18n
+            (1.0, "U", "Г", 0x55, Alpha), // no-i18n
+            (1.0, "I", "Ш", 0x49, Alpha), // no-i18n
+            (1.0, "O", "Щ", 0x4F, Alpha), // no-i18n
+            (1.0, "P", "З", 0x50, Alpha), // no-i18n
+            (1.0, "[", "Х", 0xDB, Alpha), // no-i18n
+            (1.0, "]", "Ъ", 0xDD, Alpha), // no-i18n
             (1.5, "\\", "", 0xDC, Alpha),
         ],
         &[
             (1.75, "Caps", "", 0x14, Mod),
-            (1.0, "A", "Ф", 0x41, Alpha),
-            (1.0, "S", "Ы", 0x53, Alpha),
-            (1.0, "D", "В", 0x44, Alpha),
-            (1.0, "F", "А", 0x46, Alpha),
-            (1.0, "G", "П", 0x47, Alpha),
-            (1.0, "H", "Р", 0x48, Alpha),
-            (1.0, "J", "О", 0x4A, Alpha),
-            (1.0, "K", "Л", 0x4B, Alpha),
-            (1.0, "L", "Д", 0x4C, Alpha),
-            (1.0, ";", "Ж", 0xBA, Alpha),
-            (1.0, "'", "Э", 0xDE, Alpha),
+            (1.0, "A", "Ф", 0x41, Alpha), // no-i18n
+            (1.0, "S", "Ы", 0x53, Alpha), // no-i18n
+            (1.0, "D", "В", 0x44, Alpha), // no-i18n
+            (1.0, "F", "А", 0x46, Alpha), // no-i18n
+            (1.0, "G", "П", 0x47, Alpha), // no-i18n
+            (1.0, "H", "Р", 0x48, Alpha), // no-i18n
+            (1.0, "J", "О", 0x4A, Alpha), // no-i18n
+            (1.0, "K", "Л", 0x4B, Alpha), // no-i18n
+            (1.0, "L", "Д", 0x4C, Alpha), // no-i18n
+            (1.0, ";", "Ж", 0xBA, Alpha), // no-i18n
+            (1.0, "'", "Э", 0xDE, Alpha), // no-i18n
             (2.25, "Enter", "", 0x0D, Dark),
         ],
         &[
             (2.25, "Shift", "", 0xA0, Mod),
-            (1.0, "Z", "Я", 0x5A, Alpha),
-            (1.0, "X", "Ч", 0x58, Alpha),
-            (1.0, "C", "С", 0x43, Alpha),
-            (1.0, "V", "М", 0x56, Alpha),
-            (1.0, "B", "И", 0x42, Alpha),
-            (1.0, "N", "Т", 0x4E, Alpha),
-            (1.0, "M", "Ь", 0x4D, Alpha),
-            (1.0, ",", "Б", 0xBC, Alpha),
-            (1.0, ".", "Ю", 0xBE, Alpha),
+            (1.0, "Z", "Я", 0x5A, Alpha), // no-i18n
+            (1.0, "X", "Ч", 0x58, Alpha), // no-i18n
+            (1.0, "C", "С", 0x43, Alpha), // no-i18n
+            (1.0, "V", "М", 0x56, Alpha), // no-i18n
+            (1.0, "B", "И", 0x42, Alpha), // no-i18n
+            (1.0, "N", "Т", 0x4E, Alpha), // no-i18n
+            (1.0, "M", "Ь", 0x4D, Alpha), // no-i18n
+            (1.0, ",", "Б", 0xBC, Alpha), // no-i18n
+            (1.0, ".", "Ю", 0xBE, Alpha), // no-i18n
             (1.0, "/", ".", 0xBF, Alpha),
             (2.75, "Shift", "", 0xA1, Mod),
         ],
@@ -1010,12 +1031,13 @@ pub fn layout(cv: &Canvas, r: R, look: &KbLook) -> KbHits {
             let fs = if n > 3 { m.d(0.21).max(9.0) } else if n > 1 { m.d(0.25).max(9.5) } else { m.d(0.32).max(11.0) };
             let legend = rgba(1.0, 1.0, 1.0, 0.82);
             // Cyrillic only where there's room for it.
-            if kk.cyr.is_empty() || m.s < 34.0 {
+            let cyr = second(kk);
+            if cyr.is_empty() || m.s < 34.0 {
                 cv.text(kk.top, kr, fs, Weight::Semibold, legend, Align::Center);
             } else {
                 let h = kr.h * 0.5;
                 cv.text(kk.top, R::new(kr.x + m.d(0.12), kr.y + m.d(0.04), kr.w * 0.6, h), fs, Weight::Semibold, legend, Align::Left);
-                cv.text(kk.cyr, R::new(kr.x, kr.y + h - m.d(0.04), kr.w - m.d(0.12), h), m.d(0.23), Weight::Regular, rgba(1.0, 1.0, 1.0, 0.45), Align::Right);
+                cv.text(cyr, R::new(kr.x, kr.y + h - m.d(0.04), kr.w - m.d(0.12), h), m.d(0.23), Weight::Regular, rgba(1.0, 1.0, 1.0, 0.45), Align::Right);
             }
         }
         if look.bound.contains(&kk.vk) {
