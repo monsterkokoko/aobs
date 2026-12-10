@@ -2137,6 +2137,17 @@ fn render_devart(dir: std::path::PathBuf) {
 
 /// `aobs --render-mic <dir>`: the microphone page and its island notice,
 /// offscreen into PNGs.
+/// A device's name as Windows itself gives it in the render's language
+/// (renders only: these are Windows' words, not ours).
+fn demo_device(ru: &str, en: &str, uk: &str) -> String {
+    match i18n::get() {
+        i18n::Lang::En => en,
+        i18n::Lang::Uk => uk,
+        i18n::Lang::Ru => ru,
+    }
+    .to_string()
+}
+
 /// `aobs --render-sensors <dir>`: the "Датчики" page (with this PC's real
 /// numbers), the main page's row and the tray popup with sensors pinned.
 fn render_sensors(dir: std::path::PathBuf) {
@@ -2215,7 +2226,7 @@ fn render_mic(dir: std::path::PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
     let Some(g) = ui::gfx::Gfx::new() else { return eprintln!("no gfx") };
     let mics = vec![
-        ("{0.0.1.00000000}.{8439e648-ef47-408b-86ef-43ff412c6a25}".to_string(), "Микрофон (G435 Wireless Gaming Headset)".to_string(), true), // no-i18n
+        ("{0.0.1.00000000}.{8439e648-ef47-408b-86ef-43ff412c6a25}".to_string(), demo_device("Микрофон (G435 Wireless Gaming Headset)", "Microphone (G435 Wireless Gaming Headset)", "Мікрофон (G435 Wireless Gaming Headset)"), true), // no-i18n
         ("{0.0.1.00000000}.{68cfd8e4-b0d2-4a20-b119-c27643ac2ac7}".to_string(), "Microphone Array (Realtek(R) Audio)".to_string(), false),
     ];
     let base = ui::UiState { enabled: true, palette: "mist".into(), auto: true, pins: vec![ui::pins::Pin::AltTab, ui::pins::Pin::Denoise], ..Default::default() };
@@ -2483,7 +2494,7 @@ fn render_settings(dir: std::path::PathBuf) {
         let to_main = format!("profile:{}", cfg.profiles[0].name);
         cfg.profiles.push(config::Profile {
             icon: "music".into(),
-            name: "Музыка".into(), // no-i18n
+            name: i18n::tr("Музыка").into(),
             knob_turn: "tracks".into(),
             apps: vec!["spotify.exe".into()],
             light: [2, 3, 2],
@@ -2491,13 +2502,13 @@ fn render_settings(dir: std::path::PathBuf) {
         });
         cfg.profiles.push(config::Profile {
             icon: "games".into(),
-            name: "Игры".into(), // no-i18n
+            name: i18n::tr("Игры").into(),
             remaps: vec![
                 config::Remap { from: 0x7C, to: 0x4D, mods: 3, ..Default::default() },
                 config::Remap { from: 0x14, to: 0x1B, mods: 0, ..Default::default() },
                 config::Remap { from: 0x05, to: 0x5A, mods: 1, ..Default::default() },
                 config::Remap { from: 0x06, act: "dpi:shift".into(), ..Default::default() },
-                config::Remap { from: 0x04, act: "macro:Макрос 1".into(), ..Default::default() }, // no-i18n
+                config::Remap { from: 0x04, act: format!("macro:{}", tf!("Макрос {}", 1)), ..Default::default() },
                 config::Remap { from: 0x7B, act: "url:youtube.com".into(), ..Default::default() },
                 config::Remap { from: 0x7A, act: "run:C:\\Windows\\System32\\notepad.exe".into(), focused: "move".into(), ..Default::default() },
                 config::Remap { from: 0x21, act: "pin:mic_denoise".into(), ..Default::default() },
@@ -2512,7 +2523,7 @@ fn render_settings(dir: std::path::PathBuf) {
             ..Default::default()
         });
         cfg.macros.push(config::Macro {
-            name: "Макрос 1".into(), // no-i18n
+            name: tf!("Макрос {}", 1),
             steps: vec![(0x11, false, 0), (0x43, false, 60), (0x43, true, 40), (0x11, true, 30)],
             repeat: "hold".into(),
         });
@@ -2704,17 +2715,18 @@ fn render_settings(dir: std::path::PathBuf) {
         println!("{}", path.display());
     }
     // The output picker: headset picked, then the headset unplugged.
+    let headphones = demo_device("Наушники гарнитуры (G435 Wireless Gaming Headset)", "Headset Earphone (G435 Wireless Gaming Headset)", "Навушники гарнітури (G435 Wireless Gaming Headset)"); // no-i18n
     let outputs = audio::Outputs {
         list: vec![
             ("{mon}".into(), "MAG 255F E20 (NVIDIA High Definition Audio)".into()),
-            ("{g435}".into(), "Наушники гарнитуры (G435 Wireless Gaming Headset)".into()), // no-i18n
+            ("{g435}".into(), headphones.clone()),
             ("{rtk}".into(), "Speaker (Realtek(R) Audio)".into()),
         ],
         default: "MAG 255F E20 (NVIDIA High Definition Audio)".into(),
     };
     let picked = ui::UiState {
         audio_out: "{g435}".into(),
-        audio_out_name: "Наушники гарнитуры (G435 Wireless Gaming Headset)".into(), // no-i18n
+        audio_out_name: headphones.clone(),
         outputs: outputs.clone(),
         ..st(true, A::Running, Some(true))
     };
@@ -2825,8 +2837,8 @@ fn render_settings(dir: std::path::PathBuf) {
     // The profile island, half out and open.
     {
         let mut cfg = config::DevicesCfg::default();
-        cfg.profiles.push(config::Profile { icon: "music".into(), name: "Музыка".into(), ..Default::default() }); // no-i18n
-        cfg.profiles.push(config::Profile { icon: "games".into(), name: "Игры".into(), ..Default::default() }); // no-i18n
+        cfg.profiles.push(config::Profile { icon: "music".into(), name: i18n::tr("Музыка").into(), ..Default::default() });
+        cfg.profiles.push(config::Profile { icon: "games".into(), name: i18n::tr("Игры").into(), ..Default::default() });
         let state = ui::UiState { dev_cfg: cfg, profile_now: 1, ..Default::default() };
         for (name, t) in [("i1-island-open", 1.0), ("i2-island-half", 0.45)] {
             if let Some(mut i) = island::Island::new(&g, &state) {
