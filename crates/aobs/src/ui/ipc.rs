@@ -15,22 +15,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CLASS: PCWSTR = w!("aobs.ipc");
 const MSG_OPEN: u32 = WM_APP + 0x0A0B;
-const MSG_SAY: u32 = WM_APP + 0x0A0C;
+/// Something came from an agent (see `agents`): only wakes the loop.
+const MSG_AGENT: u32 = WM_APP + 0x0A0C;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
-static SAY: AtomicBool = AtomicBool::new(false);
-
-fn say_file() -> std::path::PathBuf {
-    std::env::temp_dir().join("aobs-say.txt")
-}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == MSG_OPEN {
         OPEN.store(true, Ordering::Relaxed);
         return LRESULT(0);
     }
-    if msg == MSG_SAY {
-        SAY.store(true, Ordering::Relaxed);
+    if msg == MSG_AGENT {
         return LRESULT(0);
     }
     DefWindowProcW(hwnd, msg, wp, lp)
@@ -106,23 +101,13 @@ pub fn request_open() {
     OPEN.store(true, Ordering::Relaxed);
 }
 
-/// `aobs --say <text>` (tests): the running instance shows `text` in the
-/// island, to catch the user's eye.
-pub fn ask_running_to_say(text: &str) -> bool {
-    if std::fs::write(say_file(), text).is_err() {
-        return false;
-    }
+/// Wake the running instance's loop (from its own agent pipe thread).
+pub fn wake() {
     unsafe {
-        match FindWindowExW(HWND_MESSAGE, None, CLASS, None) {
-            Ok(h) if !h.0.is_null() => PostMessageW(h, MSG_SAY, WPARAM(0), LPARAM(0)).is_ok(),
-            _ => false,
+        if let Ok(h) = FindWindowExW(HWND_MESSAGE, None, CLASS, None) {
+            if !h.0.is_null() {
+                let _ = PostMessageW(h, MSG_AGENT, WPARAM(0), LPARAM(0));
+            }
         }
     }
-}
-
-pub fn take_say() -> Option<String> {
-    if !SAY.swap(false, Ordering::Relaxed) {
-        return None;
-    }
-    std::fs::read_to_string(say_file()).ok().filter(|t| !t.trim().is_empty())
 }

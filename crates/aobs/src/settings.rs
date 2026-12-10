@@ -19,6 +19,7 @@ use crate::ui::veil_preview::VeilPreview;
 use crate::ui::widgets::{self, plural, row_sep, row_well, tint, TEXT_X};
 use crate::ui::window::{self, Ev, Spec, UiWindow};
 use crate::ui::{TickResult, UiAction, UiState};
+use crate::i18n::tr;
 use crate::win::{self, Hwnd};
 
 #[path = "settings_devices.rs"]
@@ -27,6 +28,10 @@ mod devpage;
 mod micpage;
 #[path = "settings_taskbar.rs"]
 mod tbpage;
+#[path = "settings_agents.rs"]
+mod agentpage;
+#[path = "settings_sensors.rs"]
+mod senspage;
 
 const M: f32 = 30.0; // shadow margin
 const CW: f32 = 440.0;
@@ -50,6 +55,46 @@ const VEIL_RAD: f32 = 14.0;
 const VEIL_CELL_H: f32 = VEIL_H + 30.0;
 
 /// (config `notch` value, label).
+/// The languages, as the language row offers them: the language and its
+/// short name on the switch.
+const LANGS: [(crate::i18n::Lang, &str); 3] =
+    [(crate::i18n::Lang::En, "EN"), (crate::i18n::Lang::Uk, "УКР"), (crate::i18n::Lang::Ru, "РУС")]; // no-i18n
+
+/// "Язык": the globe, the language's own name, a three-way switch, a pin.
+fn lang_row(cv: &Canvas, ix: &mut Interact<Hit>, r: R, state: &UiState, vp: R, live: bool) {
+    if live {
+        ix.hit(r.intersect(&vp), Hit::LangRow);
+    }
+    widgets::glyph_globe(cv, row_well(cv, r, tint::LANG));
+    let now = LANGS.iter().position(|l| l.0 == crate::i18n::get()).unwrap_or(0);
+    let sw = 156.0;
+    let sr = R::new(r.right() - 16.0 - sw, r.cy() - 15.0, sw, 30.0);
+    // The pin left of the switch, as on the other rows.
+    let ph = Hit::PinBtn(Pin::Lang);
+    let near = (ix.hover_v(Hit::LangRow) + ix.hover_v(ph)).min(1.0);
+    let pr = pins::pin_button(cv, sr.x - 6.0, r.cy(), state.pins.contains(&Pin::Lang), ix.hover_v(ph), ix.press_v(ph), near);
+    if live {
+        ix.hit(pr.inset(-3.0, -3.0).intersect(&vp), ph);
+    }
+    let tx = r.x + TEXT_X;
+    let tw = pr.x - 6.0 - tx;
+    cv.text(tr("Язык"), R::new(tx, r.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    cv.text(LANGS[now].0.name(), R::new(tx, r.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+    cv.fill_rrect(sr, 9.0, rgba(1.0, 1.0, 1.0, 0.07));
+    let third = sr.w / 3.0;
+    cv.fill_rrect(R::new(sr.x + 2.0 + third * now as f32, sr.y + 2.0, third - 4.0, sr.h - 4.0), 7.0, rgba(1.0, 1.0, 1.0, 0.16));
+    for (i, (_, short)) in LANGS.iter().enumerate() {
+        let c = R::new(sr.x + third * i as f32, sr.y, third, sr.h);
+        let h = Hit::Lang(i as u8);
+        let on = i == now;
+        let col = gfx::mix(theme::TEXT2, theme::TEXT, if on { 1.0 } else { ix.hover_v(h) * 0.4 });
+        cv.text(short, c, 12.5, if on { Weight::Semibold } else { Weight::Regular }, col, Align::Center);
+        if live {
+            ix.hit(c.intersect(&vp), h);
+        }
+    }
+}
+
 const NOTCH_STYLES: [(&str, &str); 3] = [("eye", "Глазик"), ("compact", "Полоска"), ("off", "Выключена")];
 
 fn notch_index(name: &str) -> usize {
@@ -99,6 +144,9 @@ enum Hit {
     CursorEdge,
     /// "Start with Windows" switch.
     Autostart,
+    /// Interface language row: its pin room / a language (`LANGS` index).
+    LangRow,
+    Lang(u8),
     /// "Align with rulers" row.
     AlignOpen,
     /// The "arrange in Windows" link under the map: opens Display settings.
@@ -125,6 +173,10 @@ enum Hit {
     Mic(micpage::MicHit),
     /// The "Таскбар" page and the pages over it.
     Tb(tbpage::TbHit),
+    /// The "ИИ-агенты" page.
+    Agents(agentpage::AgentHit),
+    /// The "Датчики" page.
+    Sens(senspage::SensHit),
 }
 
 struct Row {
@@ -225,6 +277,10 @@ pub struct Settings {
     mic: micpage::MicUi,
     /// The "Таскбар" page (sub page 6).
     tb: tbpage::TbUi,
+    /// The "ИИ-агенты" page (sub page 7).
+    agents: agentpage::AgentUi,
+    /// The "Датчики" page (sub page 8).
+    sens: senspage::SensUi,
     /// The card widens for that page (0 narrow … 1 wide) to `wide_w`.
     wide: Anim,
     wide_w: f32,
@@ -234,18 +290,24 @@ fn palette_index(name: &str) -> usize {
     PALETTES.iter().position(|p| p.0 == name).unwrap_or(1)
 }
 
+/// The card's height and the window's width (logical), and the window's
+/// physical size, for a monitor's work area at `s`.
+fn fit(wk: win::Rect, s: f32) -> (f32, f32, i32, i32) {
+    let avail = wk.h as f32 / s - 2.0 * M - 24.0;
+    let ch = avail.clamp(420.0, 700.0);
+    // Wide enough for the "Девайсы" page; the card is drawn narrow in
+    // the middle and only grows there (the rest is click-through).
+    let wide_w = devpage::WIDE.min(wk.w as f32 / s - 2.0 * M - 24.0).max(CW);
+    (ch, wide_w, ((wide_w + 2.0 * M) * s) as i32, ((ch + 2.0 * M) * s) as i32)
+}
+
 impl Settings {
     pub fn open(g: &Gfx, state: &UiState) -> Option<Self> {
         let (cx, cy) = window::cursor();
         let mon = window::monitor_at(cx, cy);
         let s = mon.scale;
         let wk = mon.work;
-        let avail = wk.h as f32 / s - 2.0 * M - 24.0;
-        let ch = avail.clamp(420.0, 700.0);
-        // Wide enough for the "Девайсы" page; the card is drawn narrow in
-        // the middle and only grows there (the rest is click-through).
-        let wide_w = devpage::WIDE.min(wk.w as f32 / s - 2.0 * M - 24.0).max(CW);
-        let (w, h) = (((wide_w + 2.0 * M) * s) as i32, ((ch + 2.0 * M) * s) as i32);
+        let (ch, wide_w, w, h) = fit(wk, s);
         let rect = win::Rect { x: wk.x + (wk.w - w) / 2, y: wk.y + (wk.h - h) / 2, w, h };
         let win = UiWindow::new(
             g,
@@ -316,6 +378,8 @@ impl Settings {
             dev: devpage::DevUi::new(state),
             mic: micpage::MicUi::new(state),
             tb: tbpage::TbUi::new(state),
+            agents: agentpage::AgentUi::new(state),
+            sens: senspage::SensUi::new(state),
             wide: Anim::new(0.0, 0.42, 0.9),
             wide_w,
         };
@@ -541,9 +605,14 @@ impl Settings {
         self.dirty = true;
     }
 
+    /// Under the header, its edges on whole pixels: at 125% a half-pixel
+    /// edge let the main page show through the sub page in a thin line.
     fn viewport(&self) -> R {
         let c = self.card();
-        R::new(c.x, M + HEADER, c.w, self.ch - HEADER)
+        let s = self.win.scale.max(0.5);
+        let top = ((M + HEADER) * s).ceil() / s;
+        let bottom = ((M + self.ch) * s).floor() / s;
+        R::new(c.x, top, c.w, bottom - top)
     }
 
     fn max_scroll(&self) -> f32 {
@@ -711,7 +780,7 @@ impl Settings {
                             r.actions.push(UiAction::PreviewIndicate(id));
                         }
                         // Apps to bind: keep the list fresh while it's open.
-                        if self.dev.pick == Some(devpage::Pick::Apps) {
+                        if matches!(self.dev.pick, Some(devpage::Pick::Apps | devpage::Pick::Run(_))) {
                             self.start_scan(state);
                         }
                         self.dirty = true;
@@ -745,6 +814,27 @@ impl Settings {
                         }
                         self.dirty = true;
                     }
+                    Some(Hit::Agents(agentpage::AgentHit::Open)) => {
+                        self.sub = 7;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                    }
+                    Some(Hit::Agents(h)) => {
+                        r.actions.extend(self.agents.on_click(h, state));
+                        self.dirty = true;
+                    }
+                    Some(Hit::Sens(senspage::SensHit::Open)) => {
+                        self.sub = 8;
+                        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+                        self.page.set(1.0);
+                        self.ix.on_leave();
+                        crate::sysstats::touch();
+                    }
+                    Some(Hit::Sens(h)) => {
+                        r.actions.extend(self.sens.on_click(h, state));
+                        self.dirty = true;
+                    }
                     Some(Hit::Tray) => {
                         self.sub = 3;
                         self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
@@ -774,6 +864,12 @@ impl Settings {
                         r.actions.push(UiAction::SetPerformance(!state.performance));
                         self.perf.set_bool(!state.performance);
                         self.dirty = true;
+                    }
+                    Some(Hit::Lang(i)) => {
+                        let code = LANGS[i as usize].0.code();
+                        if code != crate::i18n::get().code() {
+                            r.actions.push(UiAction::SetLang(code.to_string()));
+                        }
                     }
                     Some(Hit::Autostart) => {
                         r.actions.push(UiAction::SetAutostart(!state.autostart));
@@ -839,7 +935,7 @@ impl Settings {
                     }
                     Some(Hit::Back) => {
                         if self.dev.pick_live() {
-                            self.dev.close_pick();
+                            self.dev.back_pick();
                         } else if self.outs.to > 0.5 {
                             self.outs.set(0.0);
                         } else if self.howto.to > 0.5 {
@@ -922,7 +1018,7 @@ impl Settings {
                         self.ix.on_move(m.0, m.1);
                     }
                 }
-                Ev::Wheel(d) if self.page.to > 0.5 && (2..=6).contains(&self.sub) => {
+                Ev::Wheel(d) if self.page.to > 0.5 && (2..=7).contains(&self.sub) => {
                     let max = (self.sub_content_h - self.viewport().h).max(0.0);
                     let to = (self.sub_scroll.to - d * 90.0).clamp(0.0, max);
                     self.sub_scroll.set(to);
@@ -984,13 +1080,8 @@ impl Settings {
                     self.close();
                 }
                 // Esc closes the dialog first, then inner pages.
-                // Windows doesn't run aobs's key hook while its own window is
-                // in front: a bound key / button / knob press is done here.
-                Ev::Key(vk) if crate::mediakeys::own_key(vk, true) => self.dirty = true,
-                Ev::KeyUp(vk) if crate::mediakeys::own_key(vk, false) => {}
-                Ev::MouseKey(vk) if self.dev.capture == devpage::Capture::Off && crate::mediakeys::own_key(vk, true) => {}
                 Ev::Key(0x1B) if self.sheet_open() => self.sheet_t.set(0.0),
-                Ev::Key(0x1B) if self.dev.pick_live() => self.dev.close_pick(),
+                Ev::Key(0x1B) if self.dev.pick_live() => self.dev.back_pick(),
                 Ev::Key(0x1B) if self.ask.to > 0.5 => self.ask.set(0.0),
                 Ev::Key(0x1B) if self.outs.to > 0.5 => self.outs.set(0.0),
                 Ev::Key(0x1B) if self.howto.to > 0.5 => self.howto.set(0.0),
@@ -1001,12 +1092,7 @@ impl Settings {
                     self.dev.set_capture(devpage::Capture::Off);
                 }
                 Ev::Key(0x1B) | Ev::Close => self.close(),
-                Ev::Dpi(s) => {
-                    self.win.refresh_rect();
-                    let rc = self.win.rect;
-                    self.win.place(g, rc, s);
-                    self.dirty = true;
-                }
+                Ev::Dpi(s) => self.rescale(g, s),
                 _ => {}
             }
         }
@@ -1018,7 +1104,7 @@ impl Settings {
             self.win.refresh_rect();
             let inside = self.card().contains(self.win.cursor_local());
             self.win.set_click_through(!inside);
-            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel | Hit::Dev(_) | Hit::Mic(_) | Hit::Tb(_)))
+            let hand = matches!(self.ix.hover, Some(Hit::Close | Hit::Master | Hit::Seg(_) | Hit::NotchSeg(_) | Hit::Row(_) | Hit::AltTab | Hit::Perf | Hit::Autostart | Hit::Lang(_) | Hit::Driver | Hit::Demo | Hit::Monitors | Hit::MonVeil(_) | Hit::WinDisplay | Hit::Primary(_) | Hit::PrimaryYes | Hit::PrimaryNo | Hit::Back | Hit::Howto | Hit::Out | Hit::OutPick(_) | Hit::PinBtn(_) | Hit::Edit(_) | Hit::PinAdd(_) | Hit::Tray | Hit::SheetOk | Hit::SheetCancel | Hit::Dev(_) | Hit::Mic(_) | Hit::Tb(_) | Hit::Agents(_) | Hit::Sens(_)))
                 || (self.ix.hover == Some(Hit::Audio) && state.cable == Some(true))
                 || (matches!(self.ix.hover, Some(Hit::Cursor | Hit::CursorEdge | Hit::AlignOpen)) && state.monitors.len() >= 2)
                 || (self.ix.hover == Some(Hit::Remove) && !state.removing);
@@ -1153,6 +1239,18 @@ impl Settings {
         }
         moving |= self.sub_scroll.step(dt);
         moving |= self.mic.step(dt, state, &self.ix);
+        moving |= self.agents.step(dt, state, &self.ix);
+        moving |= self.sens.step(dt, state, &self.ix);
+        // The sensors page shows live numbers: keep them coming.
+        if self.sub == 8 && self.page.v > 0.01 && !self.closing {
+            crate::sysstats::touch();
+            // The cleaning's progress shows there too.
+            let v = crate::sysstats::version().wrapping_add(crate::memclean::version() << 40);
+            if v != self.sens.seen {
+                self.sens.seen = v;
+                self.dirty = true;
+            }
+        }
         let tb_open = self.page.to > 0.5 && self.sub == 6 && !self.closing;
         moving |= self.tb.step(dt, state, &self.ix, tb_open);
         r.actions.append(&mut self.tb.out);
@@ -1195,10 +1293,45 @@ impl Settings {
         R::new(M + (self.wide_w - w) * 0.5, M, w, self.ch)
     }
 
+    /// Onto a monitor with another scale: the window is sized anew for it
+    /// (keeping the same pixels drew the card at the new scale, cut off at
+    /// the bottom), the grabbed spot staying under the cursor.
+    pub fn rescale(&mut self, g: &Gfx, s: f32) {
+        self.win.refresh_rect();
+        let rc = self.win.rect;
+        let mon = window::monitor_at(rc.x + rc.w / 2, rc.y + rc.h / 2);
+        let (ch, wide_w, w, h) = fit(mon.work, s);
+        let (cx, cy) = window::cursor();
+        let held = cx >= rc.x && cx < rc.x + rc.w && cy >= rc.y && cy < rc.y + rc.h;
+        let (ax, ay) = if held { (cx, cy) } else { (rc.x + rc.w / 2, rc.y + rc.h / 2) };
+        let x = ax - ((ax - rc.x) as f32 * w as f32 / rc.w.max(1) as f32) as i32;
+        let y = ay - ((ay - rc.y) as f32 * h as f32 / rc.h.max(1) as f32) as i32;
+        self.ch = ch;
+        self.wide_w = wide_w;
+        self.win.place(g, win::Rect { x, y, w, h }, s);
+        self.dirty = true;
+    }
+
     /// Debug (`--render-settings`): jump to a page without animation.
     pub fn debug_page(&mut self, demo: bool) {
         self.sub = 1;
         self.page = Anim::new(if demo { 1.0 } else { 0.0 }, 0.36, 0.9);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "ИИ-агенты" page without animation.
+    pub fn debug_agents(&mut self) {
+        self.sub = 7;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(0.0, 0.3, 1.0);
+        self.dirty = true;
+    }
+
+    /// Debug: open the "Датчики" page without animation, scrolled to `y`.
+    pub fn debug_sensors(&mut self, y: f32) {
+        self.sub = 8;
+        self.page = Anim::new(1.0, 0.36, 0.9);
+        self.sub_scroll = Anim::new(y, 0.3, 1.0);
         self.dirty = true;
     }
 
@@ -1315,8 +1448,12 @@ impl Settings {
         self.dev.t = 1.7;
         let pick = match over {
             "turn" => Some(devpage::Pick::Turn),
+            "ticks" => Some(devpage::Pick::Ticks),
             "apps" => Some(devpage::Pick::Apps),
+            "run" => Some(devpage::Pick::Run(0x05)),
             "icon" => Some(devpage::Pick::Icon),
+            o if o.starts_with("focused:") => u32::from_str_radix(&o[8..], 16).ok().map(devpage::Pick::Focused),
+            o if o.starts_with("copy:") => u32::from_str_radix(&o[5..], 16).ok().map(devpage::Pick::Copy),
             o => o
                 .strip_prefix("bind:")
                 .or_else(|| o.strip_prefix("combo:"))
@@ -1331,7 +1468,7 @@ impl Settings {
         if over == "nextcap" || over == "nextclash" {
             self.dev.set_capture(devpage::Capture::ProfileKey(devpage::NEXT_KEY));
             if over == "nextclash" {
-                self.dev.clash = Some((0x21, "Листает страницы".into()));
+                self.dev.clash = Some((0x21, tr("Листает страницы").into()));
             }
         }
         if over == "indicate" {
@@ -1350,7 +1487,7 @@ impl Settings {
                     self.dev.set_capture(devpage::Capture::ProfileKey(i as u8));
                 }
                 if mode == 2 {
-                    for c in "Шутеры".chars() {
+                    for c in "Шутеры".chars() { // no-i18n: a typed profile name
                         self.dev.menu_char(c);
                     }
                 }
@@ -1360,7 +1497,7 @@ impl Settings {
             self.dev.capture = devpage::Capture::To(0x7C);
         }
         // The picker's end (actions, macros): recording one, typing an address.
-        for pre in ["bindend:", "macrorec:", "texttype:"] {
+        for pre in ["bindend:", "macrorec:", "texttype:", "bindsw:"] {
             if let Some(v) = over.strip_prefix(pre).and_then(|v| u32::from_str_radix(v, 16).ok()) {
                 self.dev.open_pick(devpage::Pick::Bind(v));
                 self.dev.pick_t = Anim::new(1.0, 0.36, 0.9);
@@ -1369,6 +1506,10 @@ impl Settings {
                     for (vk, up) in [(0x11, false), (0x56, false), (0x56, true), (0x11, true), (0x0D, false), (0x0D, true)] {
                         self.dev.rec_key(vk, up);
                     }
+                }
+                if pre == "bindsw:" {
+                    // The switches' group (a debug scroll, about where it is).
+                    self.dev.pick_scroll = Anim::new(1720.0, 0.3, 1.0);
                 }
                 if pre == "texttype:" {
                     self.dev.capture = devpage::Capture::Text(v, true);
@@ -1512,6 +1653,8 @@ impl Settings {
         let mic = &self.mic;
         let mut mic_layout = self.mic.layout;
         let tb = &self.tb;
+        let agents_ui = &self.agents;
+        let sens_ui = &self.sens;
         let mut tb_layout = self.tb.layout;
         let mut tb_heights: Vec<f32> = self.tb.stack.iter().map(|l| l.content_h).collect();
         let tb_titles = self.tb.titles(state, &self.rows);
@@ -1552,8 +1695,15 @@ impl Settings {
         vals.insert(Pin::Cursor, self.cursor_sw.v);
         vals.insert(Pin::Edge, self.edge_sw.v);
         vals.insert(Pin::AutoProfile, self.dev.auto_sw.v);
+        vals.insert(Pin::BindIsland, self.dev.binds_sw.v);
+        vals.insert(Pin::BindSound, self.dev.sound_sw.v);
         vals.insert(Pin::MicFx, self.mic.on.v);
         vals.insert(Pin::Taskbar, self.tb.on.v);
+        vals.insert(Pin::AgentClaude, self.agents.claude.v);
+        vals.insert(Pin::AgentCodex, self.agents.codex.v);
+        vals.insert(Pin::AgentAnswer, self.agents.answer.v);
+        vals.insert(Pin::AgentHover, self.agents.hover.v);
+        vals.insert(Pin::AgentWork, self.agents.work.v);
         vals.insert(Pin::Denoise, self.mic.dn.v);
         vals.insert(Pin::Glitch, self.mic.glitch.v);
         vals.insert(Pin::Listen, self.mic.listen.v);
@@ -1590,15 +1740,15 @@ impl Settings {
 
         let chosen = state.targets.len();
         let master_sub = if state.enabled && !state.protecting {
-            "Включится во время звонка".to_string()
+            tr("Включится во время звонка").to_string()
         } else if state.enabled {
             if state.hidden > 0 {
-                format!("Под завесой {} {}", state.hidden, plural(state.hidden, "окно", "окна", "окон"))
+                tf!("Под завесой {} {}", state.hidden, plural(state.hidden, "окно", "окна", "окон"))
             } else {
-                "Включено".to_string()
+                tr("Включено").to_string()
             }
         } else {
-            "Выключено — всё видно".to_string()
+            tr("Выключено — всё видно").to_string()
         };
 
         self.win.draw(g, |cv: &Canvas| {
@@ -1617,9 +1767,9 @@ impl Settings {
             let w = CW - 2.0 * PAD;
             let mut y = vp.y - scroll + 4.0;
 
-            cv.text("Скрытие окон", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+            cv.text(tr("Скрытие окон"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
             y += 46.0;
-            let desc = "Выбранные окна видите только вы. В звонке или стриме зрители видят вместо них завесу.";
+            let desc = tr("Выбранные окна видите только вы. В звонке или стриме зрители видят вместо них завесу.");
             let (_, dh) = cv.g.measure(desc, 13.5, Weight::Regular, w);
             cv.para(desc, R::new(x, y, w, dh + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
             y += dh + 18.0;
@@ -1630,7 +1780,7 @@ impl Settings {
             y += 72.0 + 26.0;
 
             // Veil style.
-            section(cv, "ЗАВЕСА", x, y, w, None);
+            section(cv, tr("ЗАВЕСА"), x, y, w, None);
             y += 26.0;
             // Live thumbnails; hovering one plays its mist.
             let tw = veil_tile_w();
@@ -1656,7 +1806,7 @@ impl Settings {
                 cv.pop_transform();
                 let c = gfx::mix(theme::TEXT2, theme::TEXT, (near + hv * 0.4).min(1.0));
                 let lw = if near > 0.5 { Weight::Semibold } else { Weight::Regular };
-                cv.text(label, R::new(cell.x, cell.bottom() + 6.0, cell.w, 20.0), 13.0, lw, c, Align::Center);
+                cv.text(tr(label), R::new(cell.x, cell.bottom() + 6.0, cell.w, 20.0), 13.0, lw, c, Align::Center);
                 ix.hit(R::new(cell.x, cell.y, cell.w, VEIL_CELL_H).intersect(&vp), Hit::Seg(i as u8));
             }
             // Selection ring, sliding between thumbnails.
@@ -1676,9 +1826,9 @@ impl Settings {
             widgets::glyph_bolt(cv, row_well(cv, pr, tint::PERF));
             let tx = pr.x + TEXT_X;
             let tw = pr.right() - SWITCH_W - PIN_ROOM - tx;
-            cv.text("Режим производительности", R::new(tx, pr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            cv.text(tr("Режим производительности"), R::new(tx, pr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
             cv.text(
-                "Чёрная завеса вместо тумана, без анимаций",
+                tr("Чёрная завеса вместо тумана, без анимаций"),
                 R::new(tx, pr.y + 31.0, tw, 18.0),
                 12.0,
                 Weight::Regular,
@@ -1691,7 +1841,7 @@ impl Settings {
             y += ROW + 26.0;
 
             // Alt+Tab during calls.
-            section(cv, "ВО ВРЕМЯ ЗВОНКА", x, y, w, None);
+            section(cv, tr("ВО ВРЕМЯ ЗВОНКА"), x, y, w, None);
             y += 26.0;
             let ar = R::new(x, y, w, ROW);
             cv.fill_rrect(ar, 16.0, theme::CELL);
@@ -1704,9 +1854,9 @@ impl Settings {
             widgets::glyph_alttab(cv, row_well(cv, ar, tint::ALTTAB));
             let tx = ar.x + TEXT_X;
             let tw = ar.right() - SWITCH_W - PIN_ROOM - tx;
-            cv.text("Alt+Tab без превью", R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            cv.text(tr("Alt+Tab без превью"), R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
             cv.text(
-                "Сразу, без сетки превью на демонстрации",
+                tr("Сразу, без сетки превью на демонстрации"),
                 R::new(tx, ar.y + 31.0, tw, 18.0),
                 12.0,
                 Weight::Regular,
@@ -1719,7 +1869,7 @@ impl Settings {
             y += ROW + 26.0;
 
             // Notch over hidden windows: eye tab, slim sliver or none.
-            section(cv, "ЧЕЛКА НАД СКРЫТЫМИ ОКНАМИ", x, y, w, None);
+            section(cv, tr("ЧЕЛКА НАД СКРЫТЫМИ ОКНАМИ"), x, y, w, None);
             y += 26.0;
             // Mock windows with the notch on top; hovering one opens its
             // notch the way the real one opens.
@@ -1739,24 +1889,27 @@ impl Settings {
                 cv.pop_transform();
                 let c = gfx::mix(theme::TEXT2, theme::TEXT, (near + hv * 0.4).min(1.0));
                 let lw = if near > 0.5 { Weight::Semibold } else { Weight::Regular };
-                cv.text(label, R::new(cell.x, cell.bottom() + 6.0, cell.w, 20.0), 13.0, lw, c, Align::Center);
+                cv.text(tr(label), R::new(cell.x, cell.bottom() + 6.0, cell.w, 20.0), 13.0, lw, c, Align::Center);
                 ix.hit(R::new(cell.x, cell.y, cell.w, VEIL_CELL_H).intersect(&vp), h);
             }
             let ring = R::new(x + (tw + VEIL_GAP) * nseg, y, tw, VEIL_H).inset(-4.0, -4.0);
             cv.stroke_rrect(ring, VEIL_RAD + 4.0, theme::ACCENT, 2.0);
             y += VEIL_CELL_H + 4.0;
-            let note = match state.notch.as_str() {
+            let note = tr(match state.notch.as_str() {
                 "off" => "Без челки окна не показать по одному.",
                 "compact" => "Полоска над окном — наведи, чтобы показать его зрителям.",
                 _ => "Глазик над окном — наведи, чтобы показать его зрителям.",
-            };
+            });
             let (_, nh) = cv.g.measure(note, 12.0, Weight::Regular, w - 24.0);
             cv.para(note, R::new(x + 12.0, y, w - 24.0, nh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             y += nh + 26.0;
 
             // "Devices", "Several monitors" and "Demo features": rows that
             // open their own pages, one group, then "Start with Windows".
-            let more = R::new(x, y, w, ROW * 6.0);
+            // "Несколько мониторов" only on a PC that has had two.
+            let mons = state.monitors_seen;
+            let k = if mons { 1.0 } else { 0.0 };
+            let more = R::new(x, y, w, ROW * (8.0 + k));
             cv.fill_rrect(more, 16.0, theme::CELL);
             // Keyboards, mice, profiles.
             devpage::main_row(cv, ix, state, more, R::new(x, y, w, ROW), vp, main_live);
@@ -1768,7 +1921,15 @@ impl Settings {
             let tbr = R::new(x, y + ROW * 2.0, w, ROW);
             row_sep(cv, tbr);
             tbpage::main_row(cv, ix, state, more, tbr, vp, main_live);
-            let dr = R::new(x, y + ROW * 4.0, w, ROW);
+            // Claude Code, Codex.
+            let agr = R::new(x, y + ROW * 3.0, w, ROW);
+            row_sep(cv, agr);
+            agentpage::main_row(cv, ix, state, more, agr, vp, main_live);
+            // CPU, temperatures, charge.
+            let snr = R::new(x, y + ROW * 4.0, w, ROW);
+            row_sep(cv, snr);
+            senspage::main_row(cv, ix, state, more, snr, vp, main_live);
+            let dr = R::new(x, y + ROW * (5.0 + k), w, ROW);
             row_sep(cv, dr);
             let (hv, pv) = (ix.hover_v(Hit::Demo), ix.press_v(Hit::Demo).max(0.0));
             if hv + pv > 0.001 {
@@ -1779,32 +1940,34 @@ impl Settings {
             glyph_screen(cv, row_well(cv, dr, tint::DEMO));
             let tx = dr.x + TEXT_X;
             let tw = dr.right() - 40.0 - tx;
-            cv.text("Возможности демки", R::new(tx, dr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            cv.text(tr("Возможности демки"), R::new(tx, dr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
             let demo_sub = if state.teams_audio && state.cable == Some(true) {
                 "Звук из всех источников · включён"
             } else {
                 "Звук из всех источников"
             };
-            cv.text(demo_sub, R::new(tx, dr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+            cv.text(tr(demo_sub), R::new(tx, dr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             draw_chevron(cv, dr.right() - 24.0, dr.cy(), theme::TEXT3);
             ix.hit(dr.intersect(&vp), Hit::Demo);
-            let mr = R::new(x, y + ROW * 3.0, w, ROW);
-            row_sep(cv, mr);
-            let (hv, pv) = (ix.hover_v(Hit::Monitors), ix.press_v(Hit::Monitors).max(0.0));
-            if hv + pv > 0.001 {
-                cv.push_layer(1.0, Some((more, 16.0)));
-                cv.fill_rect(mr, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
-                cv.pop_layer();
+            let mr = R::new(x, y + ROW * 5.0, w, ROW);
+            if mons {
+                row_sep(cv, mr);
+                let (hv, pv) = (ix.hover_v(Hit::Monitors), ix.press_v(Hit::Monitors).max(0.0));
+                if hv + pv > 0.001 {
+                    cv.push_layer(1.0, Some((more, 16.0)));
+                    cv.fill_rect(mr, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
+                    cv.pop_layer();
+                }
+                glyph_monitors(cv, row_well(cv, mr, tint::MONITORS));
+                let tx = mr.x + TEXT_X;
+                let tw = mr.right() - 40.0 - tx;
+                cv.text(tr("Несколько мониторов"), R::new(tx, mr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+                cv.text(&monitors_summary(state), R::new(tx, mr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+                draw_chevron(cv, mr.right() - 24.0, mr.cy(), theme::TEXT3);
+                ix.hit(mr.intersect(&vp), Hit::Monitors);
             }
-            glyph_monitors(cv, row_well(cv, mr, tint::MONITORS));
-            let tx = mr.x + TEXT_X;
-            let tw = mr.right() - 40.0 - tx;
-            cv.text("Несколько мониторов", R::new(tx, mr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
-            cv.text(&monitors_summary(state), R::new(tx, mr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
-            draw_chevron(cv, mr.right() - 24.0, mr.cy(), theme::TEXT3);
-            ix.hit(mr.intersect(&vp), Hit::Monitors);
             // Start with Windows.
-            let sr = R::new(x, y + ROW * 5.0, w, ROW);
+            let sr = R::new(x, y + ROW * (6.0 + k), w, ROW);
             row_sep(cv, sr);
             let (hv, pv) = (ix.hover_v(Hit::Autostart), ix.press_v(Hit::Autostart).max(0.0));
             if hv + pv > 0.001 {
@@ -1815,12 +1978,16 @@ impl Settings {
             widgets::glyph_launch(cv, row_well(cv, sr, tint::STARTUP));
             let tx = sr.x + TEXT_X;
             let tw = sr.right() - SWITCH_W - PIN_ROOM - tx;
-            cv.text("Запуск с Windows", R::new(tx, sr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
-            cv.text("Сам стартует при входе", R::new(tx, sr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+            cv.text(tr("Запуск с Windows"), R::new(tx, sr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            cv.text(tr("Сам стартует при входе"), R::new(tx, sr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             draw_switch(cv, sr.right() - SWITCH_W - 16.0, sr.cy(), autostart, pv, false);
             ix.hit(sr.intersect(&vp), Hit::Autostart);
             pin_btn(cv, ix, sr, Hit::Autostart, Pin::Autostart, state, vp, main_live);
-            y += ROW * 6.0 + 26.0;
+            // Interface language.
+            let lr = R::new(x, y + ROW * (7.0 + k), w, ROW);
+            row_sep(cv, lr);
+            lang_row(cv, ix, lr, state, vp, main_live);
+            y += ROW * (8.0 + k) + 26.0;
 
             // Apps.
             let right = if chosen > 0 {
@@ -1828,13 +1995,13 @@ impl Settings {
             } else {
                 None
             };
-            section(cv, "ПРИЛОЖЕНИЯ", x, y, w, right.as_deref());
+            section(cv, tr("ПРИЛОЖЕНИЯ"), x, y, w, right.as_deref());
             y += 26.0;
             let gh = (rows.len().max(1) as f32) * ROW;
             let grp = R::new(x, y, w, gh);
             cv.fill_rrect(grp, 16.0, theme::CELL);
             if rows.is_empty() {
-                let msg = if populated { "Нет открытых окон" } else { "Ищу приложения…" };
+                let msg = tr(if populated { "Нет открытых окон" } else { "Ищу приложения…" });
                 cv.text(msg, grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
             }
             for (i, row) in rows.iter().enumerate() {
@@ -1872,11 +2039,11 @@ impl Settings {
                 // Explorer is also the desktop and taskbar; only its folder
                 // windows (and every app's Open / Save As dialog) are covered.
                 let what = if row.app.exe == "explorer.exe" {
-                    "explorer.exe · папки и диалоги файлов".to_string()
+                    tr("explorer.exe · папки и диалоги файлов").to_string()
                 } else {
                     row.app.exe.clone()
                 };
-                let sub = if row.running { what } else { format!("{what} · не запущено") };
+                let sub = if row.running { what } else { tf!("{} · не запущено", what) };
                 cv.text(&sub, R::new(tx, rr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
                 draw_switch(cv, rr.right() - SWITCH_W - 16.0, rr.cy(), row.on.v, ix.press_v(h).max(0.0), false);
                 if fade < 0.999 {
@@ -1886,30 +2053,30 @@ impl Settings {
                 pin_btn(cv, ix, rr, h, Pin::app(&row.app.exe), state, vp, main_live);
             }
             y += gh + 10.0;
-            let foot = "Выбранные остаются в списке и скрываются сразу, даже новые окна.";
+            let foot = tr("Выбранные остаются в списке и скрываются сразу, даже новые окна.");
             let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
             cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
             y += fh + 26.0;
 
             // The pins manager.
-            section(cv, "МЕНЮ В ТРЕЕ", x, y, w, None);
+            section(cv, tr("МЕНЮ В ТРЕЕ"), x, y, w, None);
             y += 26.0;
-            let tr = R::new(x, y, w, ROW);
-            cv.fill_rrect(tr, 16.0, theme::CELL);
+            let tray_r = R::new(x, y, w, ROW);
+            cv.fill_rrect(tray_r, 16.0, theme::CELL);
             let (hv, pv) = (ix.hover_v(Hit::Tray), ix.press_v(Hit::Tray).max(0.0));
             if hv + pv > 0.001 {
-                cv.push_layer(1.0, Some((tr, 16.0)));
-                cv.fill_rect(tr, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
+                cv.push_layer(1.0, Some((tray_r, 16.0)));
+                cv.fill_rect(tray_r, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
                 cv.pop_layer();
             }
-            let well = row_well(cv, tr, tint::PINS);
+            let well = row_well(cv, tray_r, tint::PINS);
             pins::glyph_pin(cv, well.cx(), well.cy(), 0.95, theme::WHITE);
-            let tx = tr.x + TEXT_X;
-            let tw = tr.right() - 40.0 - tx;
-            cv.text("Закреплённые", R::new(tx, tr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
-            cv.text(&pins_summary(state), R::new(tx, tr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
-            draw_chevron(cv, tr.right() - 24.0, tr.cy(), theme::TEXT3);
-            ix.hit(tr.intersect(&vp), Hit::Tray);
+            let tx = tray_r.x + TEXT_X;
+            let tw = tray_r.right() - 40.0 - tx;
+            cv.text(tr("Закреплённые"), R::new(tx, tray_r.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            cv.text(&pins_summary(state), R::new(tx, tray_r.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+            draw_chevron(cv, tray_r.right() - 24.0, tray_r.cy(), theme::TEXT3);
+            ix.hit(tray_r.intersect(&vp), Hit::Tray);
             y += ROW + 28.0;
             content_h = y + scroll - vp.y;
 
@@ -1946,6 +2113,32 @@ impl Settings {
                 }
                 let (end, l) = micpage::page(cv, ix, mic, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
                 mic_layout = l;
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+            }
+
+            // ---------------- "ИИ-агенты" page
+            if page > 0.001 && sub_page == 7 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let end = agentpage::page(cv, ix, agents_ui, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
+                sub_content_h = end + sub_scroll - vp.y + 24.0;
+                cv.pop_transform();
+            }
+
+            // ---------------- "Датчики" page
+            if page > 0.001 && sub_page == 8 {
+                let dx = (1.0 - page) * card.w;
+                cv.push_transform(gfx::scale_around(1.0, 0.0, 0.0, dx, 0.0));
+                cv.fill_rect(R::new(card.x, vp.y, card.w, vp.h), theme::BG);
+                if sub_live {
+                    ix.hit(vp, Hit::Card);
+                }
+                let end = senspage::page(cv, ix, sens_ui, state, x, vp.y + 4.0 - sub_scroll, w, vp, sub_live);
                 sub_content_h = end + sub_scroll - vp.y + 24.0;
                 cv.pop_transform();
             }
@@ -2039,13 +2232,13 @@ impl Settings {
                     ix.hit(vp, Hit::Card); // swallow clicks meant for the page below
                 }
                 let mut y = vp.y + 4.0;
-                cv.text("Возможности демки", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+                cv.text(tr("Возможности демки"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
                 y += 46.0;
-                let intro = "Доп. функции для демонстрации.";
+                let intro = tr("Доп. функции для демонстрации.");
                 let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
                 cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
                 y += ih + 18.0;
-                section(cv, "ЗВУК", x, y, w, None);
+                section(cv, tr("ЗВУК"), x, y, w, None);
                 y += 26.0;
                 let cable = state.cable == Some(true);
                 // One group: the switch, then "Teams setup" once there's a driver.
@@ -2065,16 +2258,16 @@ impl Settings {
                 }
                 // Right side: the switch, or the install button until there's a driver.
                 let show_button = !cable && state.audio != Some(AudioStatus::NeedsReboot) && state.cable.is_some();
-                let label = if installing { "Установка…" } else { "Установить драйвер" };
+                let label = tr(if installing { "Установка…" } else { "Установить драйвер" });
                 let bw = cv.measure(label, 13.0, Weight::Semibold) + 28.0;
                 let right_w = if cable { SWITCH_W + PIN_ROOM - 26.0 } else if show_button { bw } else { 0.0 };
                 widgets::glyph_speaker(cv, row_well(cv, ar, tint::SOUND));
                 let tx = ar.x + TEXT_X;
                 let tw = ar.right() - right_w - 16.0 - 10.0 - tx;
-                cv.text("Звук из всех источников", R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+                cv.text(tr("Звук из всех источников"), R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
                 let (sub, warn) = audio_sub;
                 let sub_c = if warn { theme::RED } else { theme::TEXT3 };
-                cv.text(sub, R::new(tx, ar.y + 31.0, tw, 18.0), 12.0, Weight::Regular, sub_c, Align::Left);
+                cv.text(tr(sub), R::new(tx, ar.y + 31.0, tw, 18.0), 12.0, Weight::Regular, sub_c, Align::Left);
                 if cable {
                     draw_switch(cv, ar.right() - SWITCH_W - 16.0, ar.cy(), audio, pv, false);
                     if sub_live {
@@ -2108,7 +2301,7 @@ impl Settings {
                     widgets::glyph_headphones(cv, row_well(cv, orr, tint::HEADPHONES));
                     let tx = orr.x + TEXT_X;
                     let tw = orr.right() - 40.0 - tx;
-                    cv.text("Слушать звук Teams в", R::new(tx, orr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+                    cv.text(tr("Слушать звук Teams в"), R::new(tx, orr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
                     let sc = if out_warn { theme::RED } else { theme::TEXT3 };
                     cv.text(&out_sub, R::new(tx, orr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, sc, Align::Left);
                     draw_chevron(cv, orr.right() - 24.0, orr.cy(), theme::TEXT3);
@@ -2117,42 +2310,42 @@ impl Settings {
                     }
                     y += ROW;
                     // "Teams setup": how to pick the cable as Teams' speaker.
-                    let tr = R::new(x, y, w, ROW);
-                    row_sep(cv, tr);
+                    let howto_r = R::new(x, y, w, ROW);
+                    row_sep(cv, howto_r);
                     let (hv, pv) = (ix.hover_v(Hit::Howto), ix.press_v(Hit::Howto).max(0.0));
-                    row_hover(cv, tr, hv, pv);
-                    let label = "Покажи как";
+                    row_hover(cv, howto_r, hv, pv);
+                    let label = tr("Покажи как");
                     let bw = cv.measure(label, 13.0, Weight::Semibold) + 28.0;
                     let right_w = if bypass { bw } else { 14.0 };
                     // Teams' own icon, like the app list rows.
-                    let ir = R::new(tr.x + widgets::ICON_X, tr.cy() - 14.0, 28.0, 28.0);
+                    let ir = R::new(howto_r.x + widgets::ICON_X, howto_r.cy() - 14.0, 28.0, 28.0);
                     teams_glyph(cv, ir, teams_icon.as_ref());
-                    let tx = tr.x + TEXT_X;
-                    let tw = tr.right() - right_w - 16.0 - 10.0 - tx;
-                    cv.text("Настройка Teams", R::new(tx, tr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+                    let tx = howto_r.x + TEXT_X;
+                    let tw = howto_r.right() - right_w - 16.0 - 10.0 - tx;
+                    cv.text(tr("Настройка Teams"), R::new(tx, howto_r.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
                     let (sub, sub_c) = if bypass {
                         ("В Teams выбран не тот динамик", theme::RED)
                     } else {
                         ("Динамик в Teams — CABLE Input", theme::TEXT3)
                     };
-                    cv.text(sub, R::new(tx, tr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, sub_c, Align::Left);
+                    cv.text(tr(sub), R::new(tx, howto_r.y + 31.0, tw, 18.0), 12.0, Weight::Regular, sub_c, Align::Left);
                     if bypass {
-                        let br = R::new(tr.right() - 16.0 - bw, tr.cy() - 16.0, bw, 32.0);
+                        let br = R::new(howto_r.right() - 16.0 - bw, howto_r.cy() - 16.0, bw, 32.0);
                         cv.begin_anim(br.inset(-2.0, -2.0), 1.0 - 0.04 * pv, br.cx(), br.cy(), 0.0, 0.0, 1.0);
                         cv.fill_rrect_accent(br, 16.0, 1.0);
                         cv.fill_rrect(br, 16.0, rgba(1.0, 1.0, 1.0, 0.10 * hv));
                         cv.text(label, br, 13.0, Weight::Semibold, theme::WHITE, Align::Center);
                         cv.end_anim();
                     } else {
-                        draw_chevron(cv, tr.right() - 24.0, tr.cy(), theme::TEXT3);
+                        draw_chevron(cv, howto_r.right() - 24.0, howto_r.cy(), theme::TEXT3);
                     }
                     if sub_live {
-                        ix.hit(tr.intersect(&vp), Hit::Howto);
+                        ix.hit(howto_r.intersect(&vp), Hit::Howto);
                     }
                     y += ROW;
                 }
                 y += 10.0;
-                let about = "Discord не передаёт звук Teams. aobs пускает его через кабель: зрители слышат Teams, ты — как обычно. Остальной звук не трогается. Показывай весь экран. Нужен драйвер VB-CABLE, ставится один раз.";
+                let about = tr("Discord не передаёт звук Teams. aobs пускает его через кабель: зрители слышат Teams, ты — как обычно. Остальной звук не трогается. Показывай весь экран. Нужен драйвер VB-CABLE, ставится один раз.");
                 let (_, ah) = cv.g.measure(about, 12.0, Weight::Regular, w - 24.0);
                 cv.para(about, R::new(x + 12.0, y, w - 24.0, ah + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
                 y += ah + 22.0;
@@ -2170,12 +2363,12 @@ impl Settings {
                     } else {
                         ("Открыл установщик — нажми Remove Driver", theme::TEXT2)
                     };
-                    cv.text(label, rr, 15.0, Weight::Regular, c, Align::Center);
+                    cv.text(tr(label), rr, 15.0, Weight::Regular, c, Align::Center);
                     if sub_live && live {
                         ix.hit(rr.intersect(&vp), Hit::Remove);
                     }
                     y += 48.0 + 8.0;
-                    let note = "Выключит звук на демке и откроет установщик. Teams сам вернётся на наушники.";
+                    let note = tr("Выключит звук на демке и откроет установщик. Teams сам вернётся на наушники.");
                     let (_, nh) = cv.g.measure(note, 12.0, Weight::Regular, w - 24.0);
                     cv.para(note, R::new(x + 12.0, y, w - 24.0, nh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
                     y += nh + 20.0;
@@ -2193,9 +2386,9 @@ impl Settings {
                     ix.hit(vp, Hit::Card);
                 }
                 let mut y = vp.y + 4.0;
-                cv.text("Настройка Teams", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+                cv.text(tr("Настройка Teams"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
                 y += 46.0;
-                let intro = "Teams обходит aobs. Один раз выбери в нём кабель — он запомнит.";
+                let intro = tr("Teams обходит aobs. Один раз выбери в нём кабель — он запомнит.");
                 let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
                 cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
                 y += ih + 16.0;
@@ -2208,6 +2401,7 @@ impl Settings {
                     "«Динамик» → «CABLE Input»",
                 ];
                 for (i, s) in steps.iter().enumerate() {
+                    let s = tr(s);
                     let tx = x + 34.0;
                     let (_, sh) = cv.g.measure(s, 13.5, Weight::Regular, w - 34.0);
                     step_badge(cv, x + 11.0, y + 10.0, i + 1);
@@ -2215,7 +2409,7 @@ impl Settings {
                     y += sh.max(20.0) + 10.0;
                 }
                 y += 6.0;
-                let foot = "Звонок перезапускать не нужно. Выключишь звук на демке — верни в Teams наушники.";
+                let foot = tr("Звонок перезапускать не нужно. Выключишь звук на демке — верни в Teams наушники.");
                 let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
                 cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
                 cv.pop_transform();
@@ -2230,13 +2424,13 @@ impl Settings {
                     ix.hit(vp, Hit::Card);
                 }
                 let mut y = vp.y + 4.0;
-                cv.text("Звук Teams", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+                cv.text(tr("Звук Teams"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
                 y += 46.0;
-                let intro = "Где ты слышишь Teams. Зрители слышат его в любом случае.";
+                let intro = tr("Где ты слышишь Teams. Зрители слышат его в любом случае.");
                 let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
                 cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
                 y += ih + 18.0;
-                section(cv, "СЛУШАТЬ В", x, y, w, None);
+                section(cv, tr("СЛУШАТЬ В"), x, y, w, None);
                 y += 26.0;
                 const OROW: f32 = 52.0;
                 let grp = R::new(x, y, w, OROW * choices.len() as f32);
@@ -2258,7 +2452,7 @@ impl Settings {
                     let well_a = if *plugged { 1.0 } else { 0.45 };
                     if id.is_empty() {
                         widgets::glyph_windows(cv, row_well(cv, rr, gfx::with_a(tint::WINDOWS, tint::WINDOWS.a * well_a)));
-                    } else if ["науш", "headphone", "headset", "гарнитур", "earbud", "buds"].iter().any(|k| low.contains(k)) {
+                    } else if ["науш", "headphone", "headset", "гарнитур", "earbud", "buds"].iter().any(|k| low.contains(k)) { // no-i18n: device names
                         widgets::glyph_headphones(cv, row_well(cv, rr, gfx::with_a(tint::HEADPHONES, tint::HEADPHONES.a * well_a)));
                     } else {
                         widgets::glyph_speaker(cv, row_well(cv, rr, gfx::with_a(tint::SOUND, tint::SOUND.a * well_a)));
@@ -2266,9 +2460,9 @@ impl Settings {
                     let tx = rr.x + TEXT_X;
                     let tw = rr.right() - 44.0 - tx;
                     let sub = if id.is_empty() {
-                        (!state.outputs.default.is_empty()).then(|| format!("Сейчас: {}", state.outputs.default))
+                        (!state.outputs.default.is_empty()).then(|| tf!("Сейчас: {}", state.outputs.default))
                     } else if !plugged {
-                        Some("Не подключено".to_string())
+                        Some(tr("Не подключено").to_string())
                     } else {
                         None
                     };
@@ -2289,7 +2483,7 @@ impl Settings {
                     }
                 }
                 y += grp.h + 10.0;
-                let foot = "Teams играет в выбранное устройство, пока оно подключено, иначе — как в Windows.";
+                let foot = tr("Teams играет в выбранное устройство, пока оно подключено, иначе — как в Windows.");
                 let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
                 cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
                 cv.pop_transform();
@@ -2312,14 +2506,14 @@ impl Settings {
                 cv.text("aobs", R::new(logo.right() + 10.0, logo.y, 120.0, 28.0), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, 1.0 - small / (1.0 - page).max(0.001)), Align::Left);
                 cv.pop_layer();
             }
-            cv.text("Скрытие окон", R::new(card.x, card.y + 4.0 * (1.0 - small), card.w, HEADER), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, small), Align::Center);
+            cv.text(tr("Скрытие окон"), R::new(card.x, card.y + 4.0 * (1.0 - small), card.w, HEADER), 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, small), Align::Center);
             if page > 0.001 {
                 // "‹ Назад" in place of the logo.
                 let br = R::new(card.x + PAD - 6.0, card.y + 14.0, 96.0, 32.0);
                 let bh = ix.hover_v(Hit::Back);
                 let bc = gfx::with_a(gfx::mix(theme::ACCENT, theme::TEXT, 0.25 * bh), page);
                 cv.polyline(&[(br.x + 14.0, br.cy() - 6.0), (br.x + 8.0, br.cy()), (br.x + 14.0, br.cy() + 6.0)], bc, 2.0);
-                cv.text("Назад", R::new(br.x + 20.0, br.y, 80.0, br.h), 15.0, Weight::Regular, bc, Align::Left);
+                cv.text(tr("Назад"), R::new(br.x + 20.0, br.y, 80.0, br.h), 15.0, Weight::Regular, bc, Align::Left);
                 if sub_live || how_live || outs_live || pick_live {
                     ix.hit(br, Hit::Back);
                 }
@@ -2330,6 +2524,8 @@ impl Settings {
                     4 => "Девайсы",
                     5 => "Микрофон",
                     6 => "Таскбар",
+                    7 => "ИИ-агенты",
+                    8 => "Датчики",
                     _ => "Возможности демки",
                 };
                 let over = match sub_page {
@@ -2342,12 +2538,12 @@ impl Settings {
                         cv.text(t, hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * a), Align::Center);
                     }
                 }
-                cv.text(title, hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * (1.0 - over)), Align::Center);
+                cv.text(tr(title), hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * (1.0 - over)), Align::Center);
                 if sub_page == 4 && pick > 0.001 {
                     cv.text(&dev.pick_title(), hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, page * pick), Align::Center);
                 }
-                cv.text("Настройка Teams", hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, howto * (1.0 - outs)), Align::Center);
-                cv.text("Звук Teams", hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, outs), Align::Center);
+                cv.text(tr("Настройка Teams"), hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, howto * (1.0 - outs)), Align::Center);
+                cv.text(tr("Звук Teams"), hr, 15.0, Weight::Semibold, gfx::with_a(theme::TEXT, outs), Align::Center);
             }
 
             let cr = R::new(card.right() - PAD - 30.0, card.y + 15.0, 30.0, 30.0);
@@ -2516,8 +2712,8 @@ fn primary_dialog(cv: &Canvas, ix: &mut Interact<Hit>, card: R, t: f32, live: bo
     let w = card.w - 2.0 * 28.0;
     let pad = 20.0;
     let tw = w - 2.0 * pad;
-    let title = format!("Сделать «{name}» основным?");
-    let body = "Сюда переедут таскбар и новые окна. Экраны мигнут, окна могут сдвинуться.";
+    let title = tf!("Сделать «{}» основным?", name);
+    let body = tr("Сюда переедут таскбар и новые окна. Экраны мигнут, окна могут сдвинуться.");
     let (_, th) = cv.g.measure(&title, 17.0, Weight::Semibold, tw);
     let (_, bh) = cv.g.measure(body, 13.0, Weight::Regular, tw);
     let h = pad + 40.0 + 12.0 + th + 8.0 + bh + 20.0 + 40.0 + pad;
@@ -2546,13 +2742,13 @@ fn primary_dialog(cv: &Canvas, ix: &mut Interact<Hit>, card: R, t: f32, live: bo
     let (nh, np) = (ix.hover_v(Hit::PrimaryNo), ix.press_v(Hit::PrimaryNo).max(0.0));
     cv.begin_anim(no.inset(-2.0, -2.0), 1.0 - 0.04 * np, no.cx(), no.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect(no, bh2 * 0.5, rgba(1.0, 1.0, 1.0, lerp(0.08, 0.14, nh)));
-    cv.text("Отмена", no, 14.0, Weight::Regular, theme::TEXT, Align::Center);
+    cv.text(tr("Отмена"), no, 14.0, Weight::Regular, theme::TEXT, Align::Center);
     cv.end_anim();
     let (yh, yp) = (ix.hover_v(Hit::PrimaryYes), ix.press_v(Hit::PrimaryYes).max(0.0));
     cv.begin_anim(yes.inset(-2.0, -2.0), 1.0 - 0.04 * yp, yes.cx(), yes.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect_accent(yes, bh2 * 0.5, 1.0);
     cv.fill_rrect(yes, bh2 * 0.5, rgba(1.0, 1.0, 1.0, 0.10 * yh));
-    cv.text("Сделать основным", yes, 14.0, Weight::Semibold, theme::WHITE, Align::Center);
+    cv.text(tr("Сделать основным"), yes, 14.0, Weight::Semibold, theme::WHITE, Align::Center);
     cv.end_anim();
     cv.end_anim();
     if live {
@@ -2577,10 +2773,10 @@ fn monitors_summary(state: &UiState) -> String {
     let n = state.monitors.len();
     let veiled = state.monitors.iter().filter(|m| m.veiled).count();
     match n {
-        0 | 1 => "Подключён один монитор".to_string(),
-        _ if veiled == n => format!("{n} {} · завеса на всех", plural(n, "монитор", "монитора", "мониторов")),
-        _ if veiled == 0 => "Завеса выключена на всех".to_string(),
-        _ => format!("Завеса на {veiled} из {n}"),
+        0 | 1 => tr("Подключён один монитор").to_string(),
+        _ if veiled == n => tf!("{} {} · завеса на всех", n, plural(n, "монитор", "монитора", "мониторов")),
+        _ if veiled == 0 => tr("Завеса выключена на всех").to_string(),
+        _ => tf!("Завеса на {} из {}", veiled, n),
     }
 }
 
@@ -2602,13 +2798,13 @@ fn monitors_page(
     live: bool,
 ) -> f32 {
     let mut y = y0;
-    cv.text("Несколько мониторов", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Несколько мониторов"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Где прятать окна, если экранов несколько.";
+    let intro = tr("Где прятать окна, если экранов несколько.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
-    section(cv, "ЗАВЕСА НА МОНИТОРАХ", x, y, w, None);
+    section(cv, tr("ЗАВЕСА НА МОНИТОРАХ"), x, y, w, None);
     y += 26.0;
 
     // Map: the desktop scaled into a cell, gaps between screens.
@@ -2640,7 +2836,7 @@ fn monitors_page(
                 cv.fill_rect(R::new(sr.x + 1.0, sr.bottom() - 5.0, sr.w - 2.0, 4.0), rgba(1.0, 1.0, 1.0, 0.16));
             }
             cv.text(&(i + 1).to_string(), R::new(sr.x, sr.cy() - 17.0, sr.w, 22.0), 17.0, Weight::Semibold, theme::TEXT, Align::Center);
-            let tag = if v > 0.5 { "завеса" } else { "видно" };
+            let tag = tr(if v > 0.5 { "завеса" } else { "видно" });
             cv.text(tag, R::new(sr.x, sr.cy() + 4.0, sr.w, 16.0), 11.0, Weight::Regular, theme::TEXT2, Align::Center);
             cv.end_anim();
             if live {
@@ -2652,7 +2848,7 @@ fn monitors_page(
 
     // A link to Windows' own arrangement page, styled as a hyperlink.
     {
-        let label = "Расположить экраны в Windows ↗";
+        let label = tr("Расположить экраны в Windows ↗");
         let lw = cv.measure(label, 13.0, Weight::Regular);
         let lr = R::new(x + 12.0, y, lw, 20.0);
         let hv = ix.hover_v(Hit::WinDisplay);
@@ -2673,7 +2869,7 @@ fn monitors_page(
     let grp = R::new(x, y, w, ROW * mons.len().max(1) as f32);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     if mons.is_empty() {
-        cv.text("Не вижу мониторов", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Не вижу мониторов"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
     }
     for (i, m) in mons.iter().enumerate() {
         let rr = R::new(x, y + ROW * i as f32, w, ROW);
@@ -2693,10 +2889,10 @@ fn monitors_page(
         cv.text(&m.name, R::new(tx, rr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
         let size = format!("{} × {}", m.rect.w, m.rect.h);
         let sub = match (m.primary, m.veiled) {
-            (true, true) => format!("Основной · {size}"),
+            (true, true) => tf!("Основной · {}", size),
             (false, true) => size,
-            (true, false) => format!("Основной · {size} · окна видно"),
-            (false, false) => format!("{size} · окна видно"),
+            (true, false) => tf!("Основной · {} · окна видно", size),
+            (false, false) => tf!("{} · окна видно", size),
         };
         cv.text(&sub, R::new(tx, rr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
         let v = on.get(i).copied().unwrap_or(if m.veiled { 1.0 } else { 0.0 });
@@ -2707,14 +2903,14 @@ fn monitors_page(
         pin_btn(cv, ix, rr, h, Pin::mon(&m.id), state, vp, live);
     }
     y += grp.h + 10.0;
-    let foot = "Без завесы монитор показывает окна как есть. Окно на стыке — под завесой.";
+    let foot = tr("Без завесы монитор показывает окна как есть. Окно на стыке — под завесой.");
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     y += fh + 26.0;
 
     // Cursor crossing at the real height + the rulers to set it up.
     let many = mons.len() >= 2;
-    section(cv, "ПЕРЕХОД КУРСОРА", x, y, w, None);
+    section(cv, tr("ПЕРЕХОД КУРСОРА"), x, y, w, None);
     y += 26.0;
     let grp = R::new(x, y, w, ROW * 3.0);
     cv.fill_rrect(grp, 16.0, theme::CELL);
@@ -2732,8 +2928,8 @@ fn monitors_page(
     widgets::glyph_cursor(cv, row_well(cv, cr, tint::CURSOR));
     let tx = cr.x + TEXT_X;
     let tw = cr.right() - SWITCH_W - PIN_ROOM - tx;
-    cv.text("Ровный переход курсора", R::new(tx, cr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
-    let csub = if many { "На ту же высоту, что и в жизни" } else { "Нужно два монитора и больше" };
+    cv.text(tr("Ровный переход курсора"), R::new(tx, cr.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    let csub = tr(if many { "На ту же высоту, что и в жизни" } else { "Нужно два монитора и больше" });
     cv.text(csub, R::new(tx, cr.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     draw_switch(cv, cr.right() - SWITCH_W - 16.0, cr.cy(), cursor_sw, ix.press_v(Hit::Cursor).max(0.0), false);
     let er = R::new(x, y + ROW, w, ROW);
@@ -2742,8 +2938,8 @@ fn monitors_page(
     widgets::glyph_edge(cv, row_well(cv, er, tint::EDGE));
     let tx = er.x + TEXT_X;
     let tw = er.right() - SWITCH_W - PIN_ROOM - tx;
-    cv.text("Упор между экранами", R::new(tx, er.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
-    cv.text("Чтобы перейти, надави сильнее", R::new(tx, er.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+    cv.text(tr("Упор между экранами"), R::new(tx, er.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    cv.text(tr("Чтобы перейти, надави сильнее"), R::new(tx, er.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     draw_switch(cv, er.right() - SWITCH_W - 16.0, er.cy(), edge_sw, ix.press_v(Hit::CursorEdge).max(0.0), false);
     let ar = R::new(x, y + ROW * 2.0, w, ROW);
     row_sep(cv, ar);
@@ -2751,9 +2947,9 @@ fn monitors_page(
     widgets::glyph_ruler(cv, row_well(cv, ar, tint::RULER));
     let tx = ar.x + TEXT_X;
     let tw = ar.right() - SWITCH_W - PIN_ROOM - tx;
-    cv.text("Выровнять по линейкам", R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    cv.text(tr("Выровнять по линейкам"), R::new(tx, ar.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
     let unknown = mons.iter().any(|m| !m.mm_known);
-    let asub = if unknown { "Линейки на всех экранах · размер одного примерный" } else { "Линейки в миллиметрах на всех экранах" };
+    let asub = tr(if unknown { "Линейки на всех экранах · размер одного примерный" } else { "Линейки в миллиметрах на всех экранах" });
     cv.text(asub, R::new(tx, ar.y + 31.0, tw, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     draw_chevron(cv, ar.right() - 24.0, ar.cy(), theme::TEXT3);
     cv.pop_layer();
@@ -2767,13 +2963,13 @@ fn monitors_page(
     pin_btn(cv, ix, er, Hit::CursorEdge, Pin::Edge, state, vp, live);
     pin_btn(cv, ix, ar, Hit::AlignOpen, Pin::Align, state, vp, live);
     y += grp.h + 10.0;
-    let foot = "Курсор переходит между экранами разного размера на ту же высоту. Линейками один раз покажи, как стоят мониторы.";
+    let foot = tr("Курсор переходит между экранами разного размера на ту же высоту. Линейками один раз покажи, как стоят мониторы.");
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     y += fh + 26.0;
 
     // Primary monitor.
-    section(cv, "ОСНОВНОЙ МОНИТОР", x, y, w, None);
+    section(cv, tr("ОСНОВНОЙ МОНИТОР"), x, y, w, None);
     y += 26.0;
     const PROW: f32 = ROW;
     let grp = R::new(x, y, w, PROW * mons.len().max(1) as f32);
@@ -2802,7 +2998,7 @@ fn monitors_page(
         }
     }
     y += grp.h + 10.0;
-    let foot = "Тут таскбар и новые окна. Экраны мигнут.";
+    let foot = tr("Тут таскбар и новые окна. Экраны мигнут.");
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     y + fh + 4.0
@@ -2812,11 +3008,11 @@ fn monitors_page(
 /// (id ""), then every real output; a picked one that's unplugged stays
 /// listed so the choice is visible.
 fn out_choices(state: &UiState) -> Vec<(String, String, bool)> {
-    let mut v = vec![(String::new(), "Как в Windows".to_string(), true)];
+    let mut v = vec![(String::new(), tr("Как в Windows").to_string(), true)];
     v.extend(state.outputs.list.iter().map(|(id, n)| (id.clone(), n.clone(), true)));
     let listed = state.outputs.list.iter().any(|(id, _)| *id == state.audio_out);
     if !state.audio_out.is_empty() && !listed && !state.outputs.list.is_empty() {
-        let name = if state.audio_out_name.is_empty() { "Выбранное устройство" } else { &state.audio_out_name };
+        let name = if state.audio_out_name.is_empty() { tr("Выбранное устройство") } else { &state.audio_out_name };
         v.push((state.audio_out.clone(), name.to_string(), false));
     }
     v
@@ -2826,7 +3022,7 @@ fn out_choices(state: &UiState) -> Vec<(String, String, bool)> {
 fn out_summary(state: &UiState) -> (String, bool) {
     let def = &state.outputs.default;
     if state.audio_out.is_empty() {
-        return if def.is_empty() { ("Как в Windows".into(), false) } else { (format!("Как в Windows · {def}"), false) };
+        return if def.is_empty() { (tr("Как в Windows").into(), false) } else { (tf!("Как в Windows · {}", def), false) };
     }
     if let Some((_, name)) = state.outputs.list.iter().find(|(id, _)| *id == state.audio_out) {
         return (name.clone(), false);
@@ -2836,7 +3032,7 @@ fn out_summary(state: &UiState) -> (String, bool) {
         return (state.audio_out_name.clone(), false);
     }
     // Long device names get cut: the news goes first.
-    (format!("Не подключено — играю в {def}"), true)
+    (tf!("Не подключено — играю в {}", def), true)
 }
 
 /// What of the audio state the settings window shows (repaint when it changes).
@@ -2876,7 +3072,7 @@ fn teams_mock(cv: &Canvas, r: R, t: f32, icon: Option<&ID2D1Bitmap1>) {
     teams_glyph(cv, R::new(r.x + 8.0, top.cy() - 7.0, 14.0, 14.0), icon);
     cv.text("Teams", R::new(r.x + 27.0, top.y, 60.0, top.h), 8.5, Weight::Semibold, ink(0.85), Align::Left);
     cv.fill_rrect(R::new(r.x + 120.0, top.y + 5.0, r.w - 240.0, 16.0), 5.0, ink(0.07));
-    cv.text("Поиск", R::new(r.x + 130.0, top.y + 5.0, 80.0, 16.0), 8.5, Weight::Regular, ink(0.35), Align::Left);
+    cv.text(tr("Поиск"), R::new(r.x + 130.0, top.y + 5.0, 80.0, 16.0), 8.5, Weight::Regular, ink(0.35), Align::Left);
     let av = (r.right() - 16.0, top.cy());
     cv.fill_circle(av.0, av.1, 7.5, gfx::hex(0x6264a7, 1.0));
     let dots = (av.0 - 22.0, top.cy());
@@ -2896,9 +3092,9 @@ fn teams_mock(cv: &Canvas, r: R, t: f32, icon: Option<&ID2D1Bitmap1>) {
 
     // Settings list (step 2: "Устройства").
     let list = R::new(rail.right(), body_y, 128.0, rail.h);
-    cv.text("Параметры", R::new(list.x + 10.0, list.y + 6.0, list.w, 18.0), 11.0, Weight::Bold, ink(0.95), Align::Left);
+    cv.text(tr("Параметры"), R::new(list.x + 10.0, list.y + 6.0, list.w, 18.0), 11.0, Weight::Bold, ink(0.95), Align::Left);
     cv.fill_rrect(R::new(list.x + 8.0, list.y + 28.0, list.w - 16.0, 15.0), 3.0, ink(0.07));
-    cv.text("Найти в параметрах", R::new(list.x + 13.0, list.y + 28.0, list.w, 15.0), 7.5, Weight::Regular, ink(0.38), Align::Left);
+    cv.text(tr("Найти в параметрах"), R::new(list.x + 13.0, list.y + 28.0, list.w, 15.0), 7.5, Weight::Regular, ink(0.38), Align::Left);
     let items = ["Общая", "Оформление", "Уведомления и действия", "Конфиденциальность", "Устройства", "Звонки"];
     for (k, name) in items.iter().enumerate() {
         let ir = R::new(list.x + 6.0, list.y + 50.0 + k as f32 * 20.0, list.w - 12.0, 18.0);
@@ -2916,7 +3112,7 @@ fn teams_mock(cv: &Canvas, r: R, t: f32, icon: Option<&ID2D1Bitmap1>) {
         }
         let c = if sel { ink(0.95) } else { ink(0.72) };
         let wt = if sel { Weight::Semibold } else { Weight::Regular };
-        cv.text(name, R::new(ir.x + 20.0, ir.y, ir.w - 20.0, ir.h), 8.5, wt, c, Align::Left);
+        cv.text(tr(name), R::new(ir.x + 20.0, ir.y, ir.w - 20.0, ir.h), 8.5, wt, c, Align::Left);
         if sel {
             step_badge(cv, ir.right() - 4.0, ir.cy(), 2);
         }
@@ -2925,15 +3121,15 @@ fn teams_mock(cv: &Canvas, r: R, t: f32, icon: Option<&ID2D1Bitmap1>) {
 
     // Devices page (step 3: the speaker box).
     let page = R::new(list.right() + 12.0, body_y, r.right() - list.right() - 24.0, rail.h);
-    cv.text("Устройства", R::new(page.x, page.y + 6.0, page.w, 18.0), 11.0, Weight::Bold, ink(0.95), Align::Left);
+    cv.text(tr("Устройства"), R::new(page.x, page.y + 6.0, page.w, 18.0), 11.0, Weight::Bold, ink(0.95), Align::Left);
     cv.fill_rect(R::new(list.right(), page.y + 30.0, r.right() - list.right(), 0.75), ink(0.08));
-    cv.text("Звук", R::new(page.x, page.y + 36.0, page.w, 14.0), 8.5, Weight::Bold, ink(0.9), Align::Left);
+    cv.text(tr("Звук"), R::new(page.x, page.y + 36.0, page.w, 14.0), 8.5, Weight::Bold, ink(0.9), Align::Left);
     let box_ = R::new(page.x, page.y + 54.0, page.w, rail.h - 62.0);
     cv.fill_rrect(box_, 6.0, gfx::hex(0x292929, 1.0));
     cv.stroke_rrect(box_.inset(0.5, 0.5), 6.0, ink(0.10), 1.0);
     let bx = box_.x + 10.0;
-    cv.text("Параметры звука", R::new(bx, box_.y + 6.0, box_.w, 14.0), 8.5, Weight::Regular, ink(0.9), Align::Left);
-    cv.text("Динамик", R::new(bx, box_.y + 24.0, box_.w, 12.0), 8.0, Weight::Regular, ink(0.8), Align::Left);
+    cv.text(tr("Параметры звука"), R::new(bx, box_.y + 6.0, box_.w, 14.0), 8.5, Weight::Regular, ink(0.9), Align::Left);
+    cv.text(tr("Динамик"), R::new(bx, box_.y + 24.0, box_.w, 12.0), 8.0, Weight::Regular, ink(0.8), Align::Left);
     let dd_w = box_.w - 20.0;
     let speaker = R::new(bx, box_.y + 38.0, dd_w, 20.0);
     cv.fill_rrect(speaker, 4.0, gfx::hex(0x1f1f1f, 1.0));
@@ -2943,10 +3139,10 @@ fn teams_mock(cv: &Canvas, r: R, t: f32, icon: Option<&ID2D1Bitmap1>) {
     let (cx, cy) = (speaker.right() - 11.0, speaker.cy());
     cv.polyline(&[(cx - 3.5, cy - 1.8), (cx, cy + 1.8), (cx + 3.5, cy - 1.8)], ink(0.7), 1.1);
     step_badge(cv, speaker.right() + 1.0, speaker.y - 1.0, 3);
-    cv.text("Микрофон", R::new(bx, speaker.bottom() + 8.0, box_.w, 12.0), 8.0, Weight::Regular, ink(0.55), Align::Left);
+    cv.text(tr("Микрофон"), R::new(bx, speaker.bottom() + 8.0, box_.w, 12.0), 8.0, Weight::Regular, ink(0.55), Align::Left);
     let mic = R::new(bx, speaker.bottom() + 22.0, dd_w, 20.0);
     cv.stroke_rrect(mic.inset(0.5, 0.5), 4.0, ink(0.12), 1.0);
-    cv.text("Микрофон (твоя гарнитура)", R::new(mic.x + 8.0, mic.y, mic.w - 26.0, mic.h), 8.5, Weight::Regular, ink(0.5), Align::Left);
+    cv.text(tr("Микрофон (твоя гарнитура)"), R::new(mic.x + 8.0, mic.y, mic.w - 26.0, mic.h), 8.5, Weight::Regular, ink(0.5), Align::Left);
     cv.pop_layer();
     cv.stroke_rrect(r.inset(0.5, 0.5), 13.5, ink(0.10), 1.0);
 }
@@ -3016,9 +3212,9 @@ fn edit(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, x: f3
 fn pins_summary(state: &UiState) -> String {
     let pins = &state.pins;
     match pins.len() {
-        0 => "Ничего не закреплено".into(),
+        0 => tr("Ничего не закреплено").into(),
         1 => pins[0].label(state),
-        n => format!("{} и ещё {}", pins[0].label(state), n - 1),
+        n => tf!("{} и ещё {}", pins[0].label(state), n - 1),
     }
 }
 
@@ -3027,30 +3223,31 @@ fn pins_summary(state: &UiState) -> String {
 #[allow(clippy::too_many_arguments)]
 fn tray_page(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, x: f32, y0: f32, w: f32, vp: R, live: bool) -> (f32, EditLayout) {
     let mut y = y0;
-    cv.text("Меню в трее", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Меню в трее"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Что открывается по клику на значок в трее.";
+    let intro = tr("Что открывается по клику на значок в трее.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
-    section(cv, "ЗАКРЕПЛЕНО", x, y, w, None);
+    section(cv, tr("ЗАКРЕПЛЕНО"), x, y, w, None);
     y += 26.0;
     let (eh, layout) = edit(cv, ix, state, ed, x + (w - pins::POP_W) * 0.5, y, pins::POP_ROW, None, live);
     y += eh + 10.0;
-    let foot = "Перетащи строку, чтобы поменять порядок.";
+    let foot = tr("Перетащи строку, чтобы поменять порядок.");
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     y += fh + 26.0;
 
-    section(cv, "МОЖНО ЗАКРЕПИТЬ", x, y, w, None);
+    section(cv, tr("МОЖНО ЗАКРЕПИТЬ"), x, y, w, None);
     y += 26.0;
     // The fixed switches and, with several screens, each monitor's veil.
     // Apps are pinned from their own rows (there are too many to list).
-    let mut rest: Vec<Pin> = Pin::STATIC.to_vec();
+    let mut rest: Vec<Pin> = Pin::STATIC.into_iter().filter(|p| p.shown(state)).collect();
     if state.monitors.len() >= 2 {
         rest.extend(state.monitors.iter().map(|m| Pin::mon(&m.id)));
     }
-    // Charge of each device that reports one.
+    // Load and temperatures, the charge of each device that reports one.
+    rest.extend(crate::sysstats::Stat::ALL.into_iter().map(Pin::stat));
     rest.extend(state.devices.iter().filter(|d| d.battery.is_some()).map(|d| Pin::bat(&d.id)));
     // Mice that keep their settings in their own memory.
     rest.extend(state.devices.iter().filter(|d| d.onboard).map(|d| Pin::mem(&d.id)));
@@ -3063,7 +3260,7 @@ fn tray_page(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
     let empty = (1.0 - total).clamp(0.0, 1.0);
     if empty > 0.01 {
         cv.push_layer(empty, None);
-        cv.text("Всё уже закреплено", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Всё уже закреплено"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
         cv.pop_layer();
     }
     let mut sy = y;
@@ -3115,7 +3312,7 @@ fn tray_page(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
         }
     }
     y += grp.h + 10.0;
-    let foot = "Приложения закрепляются кнопкой в их строке.";
+    let foot = tr("Приложения закрепляются кнопкой в их строке.");
     let (_, fh) = cv.g.measure(foot, 12.0, Weight::Regular, w - 24.0);
     cv.para(foot, R::new(x + 12.0, y, w - 24.0, fh + 4.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     (y + fh + 4.0, layout)
@@ -3129,8 +3326,8 @@ fn pin_sheet(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
     let w = card.w - 2.0 * 20.0;
     let pad = 20.0;
     let tw = w - 2.0 * pad;
-    let title = if new { "Закрепить в трее?" } else { "Меню в трее" };
-    let body = if new { "Так будет в меню трея. Строки можно перетаскивать." } else { "Перетащи строку, чтобы поменять порядок." };
+    let title = tr(if new { "Закрепить в трее?" } else { "Меню в трее" });
+    let body = tr(if new { "Так будет в меню трея. Строки можно перетаскивать." } else { "Перетащи строку, чтобы поменять порядок." });
     let (_, th) = cv.g.measure(title, 17.0, Weight::Semibold, tw);
     let (_, bh) = cv.g.measure(body, 13.0, Weight::Regular, tw);
     // Rows shrink a little when the window is short.
@@ -3162,13 +3359,13 @@ fn pin_sheet(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, ed: &EdArgs, 
     let (nh, np) = (ix.hover_v(Hit::SheetCancel), ix.press_v(Hit::SheetCancel).max(0.0));
     cv.begin_anim(no.inset(-2.0, -2.0), 1.0 - 0.04 * np, no.cx(), no.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect(no, bh2 * 0.5, rgba(1.0, 1.0, 1.0, lerp(0.08, 0.14, nh)));
-    cv.text("Отмена", no, 14.0, Weight::Regular, theme::TEXT, Align::Center);
+    cv.text(tr("Отмена"), no, 14.0, Weight::Regular, theme::TEXT, Align::Center);
     cv.end_anim();
     let (yh, yp) = (ix.hover_v(Hit::SheetOk), ix.press_v(Hit::SheetOk).max(0.0));
     cv.begin_anim(yes.inset(-2.0, -2.0), 1.0 - 0.04 * yp, yes.cx(), yes.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect_accent(yes, bh2 * 0.5, 1.0);
     cv.fill_rrect(yes, bh2 * 0.5, rgba(1.0, 1.0, 1.0, 0.10 * yh));
-    cv.text(if new { "Закрепить" } else { "Готово" }, yes, 14.0, Weight::Semibold, theme::WHITE, Align::Center);
+    cv.text(tr(if new { "Закрепить" } else { "Готово" }), yes, 14.0, Weight::Semibold, theme::WHITE, Align::Center);
     cv.end_anim();
     cv.end_anim();
     if live {

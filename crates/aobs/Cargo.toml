@@ -10,7 +10,7 @@ aobs-spoiler = { path = "../spoiler", default-features = false }
 winit = "0.30"
 tray-icon = "0.26"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 micfx-shared = { path = "../micfx-shared" }
 
 [build-dependencies]
@@ -29,6 +29,7 @@ features = [
     "Win32_System_WinRT",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
@@ -55,6 +56,8 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

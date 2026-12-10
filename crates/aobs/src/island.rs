@@ -7,12 +7,16 @@
 //!
 //! The same island tells when a device's battery runs low (`show_battery`):
 //! the device on red, its name, the charge; and when the microphone's
-//! effect fell back to the plain mic (`show_mic`).
+//! effect fell back to the plain mic (`show_mic`); and when a key flipped
+//! one of the app's switches (`show_pin`): its icon, name, and a switch
+//! that slides over.
 
 use std::time::{Duration, Instant};
 
+use crate::i18n::tr;
 use crate::ui::anim::{lerp, ramp, Anim};
-use crate::ui::gfx::{self, rgba, theme, Align, Canvas, Gfx, Weight, R};
+use crate::ui::gfx::{self, draw_switch, rgba, theme, Align, Canvas, Gfx, Weight, R, SWITCH_W};
+use crate::ui::pins::Pin;
 use crate::ui::widgets;
 use crate::ui::window::{self, Spec, UiWindow};
 use crate::ui::{TickResult, UiState};
@@ -48,6 +52,22 @@ struct Shown {
     bat: Option<LowBattery>,
     /// Telling of the microphone (the line under "Микрофон").
     mic: bool,
+    /// Telling of a switch a key flipped.
+    pin: Option<PinShown>,
+}
+
+/// A switch a key flipped: where it is now, or why it can't move.
+#[derive(Clone, PartialEq)]
+struct PinShown {
+    pin: Pin,
+    on: bool,
+    note: Option<&'static str>,
+}
+
+impl PinShown {
+    fn small(&self) -> &'static str {
+        self.note.unwrap_or(if self.on { tr("Включено") } else { tr("Выключено") })
+    }
 }
 
 pub struct Island {
@@ -59,6 +79,12 @@ pub struct Island {
     content: Anim,
     /// The icon's pop.
     pop: Anim,
+    /// A flipped switch's knob (0 off … 1 on), and where it goes once the
+    /// island is open enough to see it go.
+    knob: Anim,
+    knob_to: Option<f32>,
+    /// What a pin's icon is drawn from (app icons, monitor numbers).
+    pin_state: Option<Box<UiState>>,
     /// Old content out, new in (0 → 1) when it switches again while open.
     swap: Anim,
     /// The lit dot's position (profile index).
@@ -82,16 +108,17 @@ fn shown_of(state: &UiState) -> Shown {
         n,
         bat: None,
         mic: false,
+        pin: None,
     }
 }
 
 fn battery_word(k: crate::devices::Kind) -> &'static str {
     use crate::devices::Kind;
     match k {
-        Kind::Keyboard => "Клавиатура садится",
-        Kind::Mouse => "Мышь садится",
-        Kind::Headset => "Наушники садятся",
-        Kind::Other => "Заряд на исходе",
+        Kind::Keyboard => tr("Клавиатура садится"),
+        Kind::Mouse => tr("Мышь садится"),
+        Kind::Headset => tr("Наушники садятся"),
+        Kind::Other => tr("Заряд на исходе"),
     }
 }
 
@@ -111,8 +138,12 @@ fn rect_now() -> (win::Rect, f32) {
 /// Open width for this content.
 fn open_w(g: &Gfx, s: &Shown) -> f32 {
     let (tw, _) = g.measure(&s.name, 16.0, Weight::Semibold, 400.0);
+    if let Some(p) = &s.pin {
+        let (sw, _) = g.measure(p.small(), 11.5, Weight::Regular, 400.0);
+        return (20.0 + 40.0 + 14.0 + tw.max(sw) + 22.0 + SWITCH_W + 20.0).clamp(260.0, NW - 40.0);
+    }
     if s.mic {
-        let (sw, _) = g.measure("Микрофон", 11.5, Weight::Regular, 400.0);
+        let (sw, _) = g.measure(tr("Микрофон"), 11.5, Weight::Regular, 400.0);
         return (20.0 + 40.0 + 14.0 + tw.max(sw) + 26.0).clamp(260.0, NW - 40.0);
     }
     if let Some(b) = &s.bat {
@@ -135,12 +166,21 @@ impl Island {
 
     /// Out with a low battery.
     pub fn new_battery(g: &Gfx, b: LowBattery) -> Option<Self> {
-        Self::with(g, Shown { icon: String::new(), name: b.name.clone(), idx: 0, n: 1, bat: Some(b), mic: false })
+        Self::with(g, Shown { icon: String::new(), name: b.name.clone(), idx: 0, n: 1, bat: Some(b), mic: false, pin: None })
     }
 
     /// Out with a word about the microphone.
     pub fn new_mic(g: &Gfx, text: &str) -> Option<Self> {
-        Self::with(g, Shown { icon: String::new(), name: text.into(), idx: 0, n: 1, bat: None, mic: true })
+        Self::with(g, Shown { icon: String::new(), name: text.into(), idx: 0, n: 1, bat: None, mic: true, pin: None })
+    }
+
+    /// Out with a switch a key flipped (`on`: where it is now; `note`: why
+    /// it didn't move).
+    pub fn new_pin(g: &Gfx, pin: Pin, on: bool, note: Option<&'static str>, state: &UiState) -> Option<Self> {
+        let mut me = Self::with(g, pin_shown(pin, on, note, state, 0, 1))?;
+        me.pin_state = Some(Box::new(state.clone()));
+        me.aim_knob(on, note, false);
+        Some(me)
     }
 
     fn with(g: &Gfx, cur: Shown) -> Option<Self> {
@@ -158,6 +198,9 @@ impl Island {
             appear: Anim::new(0.0, 0.18, 1.0),
             content: Anim::new(0.0, 0.3, 1.0),
             pop: Anim::new(0.0, 0.42, 0.5),
+            knob: Anim::new(0.0, 0.34, 0.8),
+            knob_to: None,
+            pin_state: None,
             swap: Anim::new(1.0, 0.36, 0.9),
             dot: Anim::new(cur.idx as f32, 0.42, 0.72),
             width: Anim::new(w, 0.45, 0.8),
@@ -195,14 +238,39 @@ impl Island {
     /// A battery ran low (over whatever is out).
     pub fn show_battery(&mut self, g: &Gfx, b: LowBattery) {
         // Keeps the profile dots where they are for the way back.
-        let next = Shown { icon: String::new(), name: b.name.clone(), idx: self.cur.idx, n: self.cur.n, bat: Some(b), mic: false };
+        let next = Shown { icon: String::new(), name: b.name.clone(), idx: self.cur.idx, n: self.cur.n, bat: Some(b), mic: false, pin: None };
         self.show_shown(g, next);
     }
 
     /// The microphone's effect fell back (over whatever is out).
     pub fn show_mic(&mut self, g: &Gfx, text: &str) {
-        let next = Shown { icon: String::new(), name: text.into(), idx: self.cur.idx, n: self.cur.n, bat: None, mic: true };
+        let next = Shown { icon: String::new(), name: text.into(), idx: self.cur.idx, n: self.cur.n, bat: None, mic: true, pin: None };
         self.show_shown(g, next);
+    }
+
+    /// A key flipped a switch (over whatever is out).
+    pub fn show_pin(&mut self, g: &Gfx, pin: Pin, on: bool, note: Option<&'static str>, state: &UiState) {
+        // The same switch again while it's out: the knob just goes back.
+        let again = self.cur.pin.as_ref().is_some_and(|p| p.pin == pin) && self.open.to > 0.5;
+        self.pin_state = Some(Box::new(state.clone()));
+        self.show_shown(g, pin_shown(pin, on, note, state, self.cur.idx, self.cur.n));
+        self.aim_knob(on, note, again);
+    }
+
+    /// The knob starts where the switch was and goes where it is now.
+    fn aim_knob(&mut self, on: bool, note: Option<&'static str>, again: bool) {
+        let to = if on { 1.0 } else { 0.0 };
+        if note.is_some() {
+            self.knob = Anim::new(to, 0.34, 0.8);
+            self.knob_to = None;
+        } else if again {
+            self.knob.set(to);
+            self.knob_to = None;
+        } else {
+            self.knob = Anim::new(1.0 - to, 0.34, 0.8);
+            self.knob_to = Some(to);
+        }
+        self.dirty = true;
     }
 
     fn show_shown(&mut self, g: &Gfx, next: Shown) {
@@ -251,7 +319,12 @@ impl Island {
         if self.open.to < 0.5 && self.open.v < 0.08 {
             self.appear.set(0.0);
         }
-        let mut moving = false;
+        if let Some(to) = self.knob_to.filter(|_| self.content.v > 0.6 && self.open.v > 0.6) {
+            self.knob.set(to);
+            self.knob_to = None;
+        }
+        let mut moving = self.knob_to.is_some();
+        moving |= self.knob.step(dt);
         moving |= self.open.step(dt);
         moving |= self.appear.step(dt);
         moving |= self.content.step(dt);
@@ -291,9 +364,12 @@ impl Island {
         let pop = self.pop.v;
         let swap = self.swap.c01();
         let dot = self.dot.v;
+        let knob = self.knob.v;
         let cur = self.cur.clone();
         let prev = self.prev.clone();
-        self.win.draw(g, |cv: &Canvas| paint(cv, isl, open, appear, content, pop, swap, dot, &cur, prev.as_ref()));
+        let st = self.pin_state.take();
+        self.win.draw(g, |cv: &Canvas| paint(cv, isl, open, appear, content, pop, swap, dot, knob, &cur, prev.as_ref(), st.as_deref()));
+        self.pin_state = st;
     }
 
     /// Debug (`--render-settings`): the island open, into a PNG.
@@ -304,13 +380,20 @@ impl Island {
         set(&mut self.content, 1.0);
         set(&mut self.pop, 1.0);
         set(&mut self.swap, 1.0);
+        if let Some(to) = self.knob_to.take() {
+            set(&mut self.knob, to);
+        }
         self.win.snapshot = Some(path);
         self.paint(g);
     }
 }
 
+fn pin_shown(pin: Pin, on: bool, note: Option<&'static str>, state: &UiState, idx: usize, n: usize) -> Shown {
+    Shown { icon: String::new(), name: pin.label(state), idx, n, bat: None, mic: false, pin: Some(PinShown { pin, on, note }) }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, swap: f32, dot: f32, cur: &Shown, prev: Option<&Shown>) {
+fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, swap: f32, dot: f32, knob: f32, cur: &Shown, prev: Option<&Shown>, st: Option<&UiState>) {
     cv.push_layer(appear, None);
     if open > 0.05 {
         cv.push_layer(open.min(1.0), None);
@@ -326,7 +409,11 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
 
     if content > 0.005 {
         cv.push_clip_path(&geom);
-        let tint_of = |s: &Shown| if s.bat.is_some() || s.mic { widgets::tint::LOW } else { widgets::profile_tint(&s.icon) };
+        let tint_of = |s: &Shown| match &s.pin {
+            Some(p) => p.pin.tint(),
+            None if s.bat.is_some() || s.mic => widgets::tint::LOW,
+            None => widgets::profile_tint(&s.icon),
+        };
         let tint = tint_of(cur);
         // The profile's colour glowing up from behind its icon.
         let (gx, gy) = (isl.x + 40.0, isl.cy() + 4.0);
@@ -344,6 +431,16 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
             }
             cv.push_layer(a, None);
             cv.push_transform(gfx::scale_around(s, well.cx(), well.cy(), 0.0, 0.0));
+            if let Some(p) = &sh.pin {
+                // The tray's own icon (well and all), grown to the island's size.
+                let small = R::new(well.cx() - 14.0, well.cy() - 14.0, 28.0, 28.0);
+                cv.push_transform(gfx::scale_around(well.w / small.w, well.cx(), well.cy(), 0.0, 0.0));
+                p.pin.draw_icon(cv, small, st.unwrap_or(&UiState::default()));
+                cv.pop_transform();
+                cv.pop_transform();
+                cv.pop_layer();
+                return;
+            }
             cv.fill_rrect(well, 13.0, tint_of(sh));
             cv.push_transform(gfx::scale_around(1.15, well.cx(), well.cy(), 0.0, 0.0));
             match &sh.bat {
@@ -370,6 +467,7 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
         // Text: "Профиль" over the name; the name slides up into place.
         let tx = well.right() + 14.0;
         let right_w = |s: &Shown| match &s.bat {
+            None if s.pin.is_some() => SWITCH_W + 20.0,
             Some(b) => cv.measure(&pct_label(b), 16.0, Weight::Semibold) + 10.0 + 26.0 + 14.0,
             None if s.n > 1 && !s.mic => dots_w(s.n) + 16.0,
             None => 0.0,
@@ -382,7 +480,11 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
         let words = |s: &Shown, a: f32, dy: f32, small_a: f32, small_dy: f32| {
             let tw = isl.right() - 20.0 - right_w(s) - tx;
             if small_a > 0.005 {
-                let small = if s.mic { "Микрофон" } else { s.bat.as_ref().map_or("Профиль", |b| battery_word(b.kind)) };
+                let small = match &s.pin {
+                    Some(p) => p.small(),
+                    None if s.mic => tr("Микрофон"),
+                    None => s.bat.as_ref().map_or(tr("Профиль"), |b| battery_word(b.kind)),
+                };
                 cv.text(small, R::new(tx, cy - 19.0 + rise * 0.5 + small_dy, tw, 16.0), 11.5, Weight::Regular, gfx::with_a(theme::TEXT3, small_a), Align::Left);
             }
             if a <= 0.005 {
@@ -401,7 +503,7 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
             }
         };
         match prev.filter(|_| swap < 1.0) {
-            Some(p) if p.bat.is_none() && cur.bat.is_none() && !p.mic && !cur.mic => {
+            Some(p) if p.bat.is_none() && cur.bat.is_none() && !p.mic && !cur.mic && p.pin.is_none() && cur.pin.is_none() => {
                 words(p, content * (1.0 - swap), -10.0 * swap, 0.0, 0.0);
                 words(cur, content * swap, 10.0 * (1.0 - swap), content, 0.0);
             }
@@ -415,7 +517,14 @@ fn paint(cv: &Canvas, isl: R, open: f32, appear: f32, content: f32, pop: f32, sw
         // Which of how many: dots; the lit one is a pill in the profile's
         // colour that flows over from the last one (each dot widens as the
         // pill passes it, so the row keeps its length).
-        if cur.n > 1 && cur.bat.is_none() && !cur.mic {
+        // A flipped switch: its knob slides over (still, when it couldn't).
+        if let Some(p) = &cur.pin {
+            let a = content * if prev.is_some() { swap } else { 1.0 };
+            cv.push_layer(a * if p.note.is_some() { 0.45 } else { 1.0 }, None);
+            draw_switch(cv, isl.right() - 20.0 - SWITCH_W, cy, knob, 0.0, false);
+            cv.pop_layer();
+        }
+        if cur.n > 1 && cur.bat.is_none() && !cur.mic && cur.pin.is_none() {
             let mut x = isl.right() - 20.0 - dots_w(cur.n);
             let lit_c = gfx::mix(tint, theme::WHITE, 0.3);
             for i in 0..cur.n {

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT};
 
+use crate::i18n::tr;
 use crate::monitors::Placed;
 use crate::ui::anim::{lerp, Anim};
 use crate::ui::gfx::{self, rgba, theme, Align as TA, Canvas, Gfx, Weight, R};
@@ -65,7 +66,7 @@ impl Align {
         for m in &state.monitors {
             let scale = window::monitor_at(m.rect.x + m.rect.w / 2, m.rect.y + m.rect.h / 2).scale;
             let spec = Spec {
-                title: "aobs — линейки",
+                title: tr("aobs — линейки"),
                 rect: m.rect,
                 topmost: true,
                 no_activate: false,
@@ -384,7 +385,7 @@ fn marker(cv: &Canvas, x: f32, y: f32, horizontal: bool, far: bool) {
 fn card(cv: &Canvas, ix: &mut Interact<Hit>, m: &MonitorRow, i: usize, w: f32, h: f32) {
     let pad = 22.0;
     let tw = CARD_W - 2.0 * pad;
-    let how = "Тащи экран мышью, пока деления на соседних мониторах не совпадут. Стрелки — 0,5 мм, с Shift — 5 мм.";
+    let how = tr("Тащи экран мышью, пока деления на соседних мониторах не совпадут. Стрелки — 0,5 мм, с Shift — 5 мм.");
     let (_, hh) = cv.g.measure(how, 13.0, Weight::Regular, tw);
     let ch = pad + 32.0 + 10.0 + hh + 20.0 + 40.0 + pad;
     let r = R::new((w - CARD_W) * 0.5, (h - ch) * 0.5, CARD_W, ch);
@@ -398,11 +399,11 @@ fn card(cv: &Canvas, ix: &mut Interact<Hit>, m: &MonitorRow, i: usize, w: f32, h
     cv.text(&(i + 1).to_string(), R::new(r.x + pad, y, 32.0, 32.0), 15.0, Weight::Bold, theme::WHITE, TA::Center);
     let nx = r.x + pad + 44.0;
     cv.text(&m.name, R::new(nx, y - 2.0, r.right() - pad - nx, 20.0), 16.0, Weight::Semibold, theme::TEXT, TA::Left);
-    let size = format!(
-        "{:.0} × {:.0} мм{}",
-        m.mm[2],
-        m.mm[3],
-        if m.mm_known { "" } else { " · размер примерный" }
+    let size = tf!(
+        "{} × {} мм{}",
+        format!("{:.0}", m.mm[2]),
+        format!("{:.0}", m.mm[3]),
+        if m.mm_known { "" } else { tr(" · размер примерный") }
     );
     cv.text(&size, R::new(nx, y + 18.0, r.right() - pad - nx, 16.0), 12.0, Weight::Regular, theme::TEXT3, TA::Left);
     y += 32.0 + 10.0;
@@ -410,23 +411,23 @@ fn card(cv: &Canvas, ix: &mut Interact<Hit>, m: &MonitorRow, i: usize, w: f32, h
     y += hh + 20.0;
     // Buttons: Сбросить (text) … Отмена, Готово.
     let bh = 36.0;
-    let done_w = cv.measure("Готово", 14.0, Weight::Semibold) + 36.0;
-    let cancel_w = cv.measure("Отмена", 14.0, Weight::Regular) + 32.0;
+    let done_w = cv.measure(tr("Готово"), 14.0, Weight::Semibold) + 36.0;
+    let cancel_w = cv.measure(tr("Отмена"), 14.0, Weight::Regular) + 32.0;
     let done = R::new(r.right() - pad - done_w, y, done_w, bh);
     let cancel = R::new(done.x - 10.0 - cancel_w, y, cancel_w, bh);
-    let reset = R::new(r.x + pad - 8.0, y, cv.measure("Сбросить", 14.0, Weight::Regular) + 16.0, bh);
+    let reset = R::new(r.x + pad - 8.0, y, cv.measure(tr("Сбросить"), 14.0, Weight::Regular) + 16.0, bh);
     let press = |ix: &Interact<Hit>, h: Hit| ix.press_v(h).max(0.0);
     cv.begin_anim(done.inset(-2.0, -2.0), 1.0 - 0.04 * press(ix, Hit::Done), done.cx(), done.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect_accent(done, bh * 0.5, 1.0);
     cv.fill_rrect(done, bh * 0.5, rgba(1.0, 1.0, 1.0, 0.10 * ix.hover_v(Hit::Done)));
-    cv.text("Готово", done, 14.0, Weight::Semibold, theme::WHITE, TA::Center);
+    cv.text(tr("Готово"), done, 14.0, Weight::Semibold, theme::WHITE, TA::Center);
     cv.end_anim();
     cv.begin_anim(cancel.inset(-2.0, -2.0), 1.0 - 0.04 * press(ix, Hit::Cancel), cancel.cx(), cancel.cy(), 0.0, 0.0, 1.0);
     cv.fill_rrect(cancel, bh * 0.5, rgba(1.0, 1.0, 1.0, lerp(0.08, 0.14, ix.hover_v(Hit::Cancel))));
-    cv.text("Отмена", cancel, 14.0, Weight::Regular, theme::TEXT, TA::Center);
+    cv.text(tr("Отмена"), cancel, 14.0, Weight::Regular, theme::TEXT, TA::Center);
     cv.end_anim();
     let rc = gfx::mix(theme::ACCENT, theme::TEXT, 0.25 * ix.hover_v(Hit::Reset));
-    cv.text("Сбросить", reset, 14.0, Weight::Regular, rc, TA::Center);
+    cv.text(tr("Сбросить"), reset, 14.0, Weight::Regular, rc, TA::Center);
     ix.hit(done, Hit::Done);
     ix.hit(cancel, Hit::Cancel);
     ix.hit(reset, Hit::Reset);

@@ -90,7 +90,7 @@ pub fn list() -> Vec<Display> {
     out.sort_by_key(|d| (d.rect.x, d.rect.y));
     for (i, d) in out.iter_mut().enumerate() {
         if d.name.is_empty() {
-            d.name = format!("Монитор {}", i + 1);
+            d.name = tf!("Монитор {}", i + 1);
         }
     }
     out
@@ -326,7 +326,7 @@ fn target_names() -> Vec<(String, String, String)> {
             let mut name = wide(&tgt.monitorFriendlyDeviceName);
             // A laptop's own panel has no name of its own.
             if name.is_empty() && tgt.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL {
-                name = "Экран ноутбука".into();
+                name = crate::i18n::tr("Экран ноутбука").into();
             }
             out.push((
                 wide(&src.viewGdiDeviceName),

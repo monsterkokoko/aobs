@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::i18n::tr;
 use crate::ui::anim::{lerp, ramp, Anim};
 use crate::ui::gfx::{self, rgba, theme, Align, Canvas, Gfx, Weight, R};
 use crate::ui::interact::Interact;
@@ -339,12 +340,12 @@ impl Notch {
                 let sw = 28.0;
                 let tw = isl.right() - bw - 14.0 - sw - 6.0 - 8.0 - tx;
                 let (t1, mut t2) = if rev > 0.5 {
-                    ("Видно на демонстрации", format!("{app} · зрители видят окно"))
+                    (tr("Видно на демонстрации"), tf!("{} · зрители видят окно", app))
                 } else {
-                    ("Скрыто на демонстрации", format!("{app} · видите только вы"))
+                    (tr("Скрыто на демонстрации"), tf!("{} · видите только вы", app))
                 };
                 if size_hv > 0.5 {
-                    t2 = if size_target_compact { "Сделать челку тонкой полоской" } else { "Вернуть челку с глазиком" }.into();
+                    t2 = if size_target_compact { tr("Сделать челку тонкой полоской") } else { tr("Вернуть челку с глазиком") }.into();
                 }
                 cv.text(t1, R::new(tx, cy - 17.0 + slide, tw, 18.0), 13.5, Weight::Semibold, theme::TEXT, Align::Left);
                 cv.text(&t2, R::new(tx, cy + 1.0 + slide, tw, 16.0), 11.5, Weight::Regular, theme::TEXT2, Align::Left);

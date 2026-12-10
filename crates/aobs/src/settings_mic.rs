@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::config::MicCfg;
+use crate::i18n::tr;
 use crate::micfx::Status as FxStatus;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -296,24 +297,24 @@ pub fn chosen_mic(state: &UiState) -> String {
 fn status_line(state: &UiState) -> (String, bool) {
     let v = &state.mic_view;
     if !v.error.is_empty() && matches!(v.status, FxStatus::Absent | FxStatus::Outdated | FxStatus::Unsupported) {
-        return (v.error.clone(), true);
+        return (tr(&v.error).to_string(), true);
     }
     match v.status {
-        FxStatus::Checking => ("Проверяю…".into(), false),
+        FxStatus::Checking => (tr("Проверяю…").into(), false),
         FxStatus::Absent => match &v.slot.other {
-            Some(o) => (format!("Сейчас в микрофоне {o}"), false),
-            None => ("Встроится в микрофон, нужен админ".into(), false),
+            Some(o) => (tf!("Сейчас в микрофоне {}", o), false),
+            None => (tr("Встроится в микрофон, нужен админ").into(), false),
         },
-        FxStatus::Installing => ("Ставлю — подтверди в окне Windows".into(), false),
-        FxStatus::Removing => ("Убираю…".into(), false),
-        FxStatus::Outdated => ("Есть новая версия эффекта".into(), false),
-        FxStatus::Unsupported => ("Этот микрофон пока не поддерживается".into(), true),
-        FxStatus::Idle if !state.mic.on => ("Выключено — голос как есть".into(), false),
-        FxStatus::Idle => ("Готово, ждёт звонка".into(), false),
-        FxStatus::Running if !state.mic.on => ("Выключено — голос как есть".into(), false),
-        FxStatus::Running if v.latency_ms > 0 => (format!("Работает · задержка {} мс", v.latency_ms), false),
-        FxStatus::Running => ("Работает".into(), false),
-        FxStatus::Fallback => ("Сбой — голос идёт без эффектов".into(), true),
+        FxStatus::Installing => (tr("Ставлю — подтверди в окне Windows").into(), false),
+        FxStatus::Removing => (tr("Убираю…").into(), false),
+        FxStatus::Outdated => (tr("Есть новая версия эффекта").into(), false),
+        FxStatus::Unsupported => (tr("Этот микрофон пока не поддерживается").into(), true),
+        FxStatus::Idle if !state.mic.on => (tr("Выключено — голос как есть").into(), false),
+        FxStatus::Idle => (tr("Готово, ждёт звонка").into(), false),
+        FxStatus::Running if !state.mic.on => (tr("Выключено — голос как есть").into(), false),
+        FxStatus::Running if v.latency_ms > 0 => (tf!("Работает · задержка {} мс", v.latency_ms), false),
+        FxStatus::Running => (tr("Работает").into(), false),
+        FxStatus::Fallback => (tr("Сбой — голос идёт без эффектов").into(), true),
     }
 }
 
@@ -329,25 +330,25 @@ pub fn main_row(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, grp: R, r:
     widgets::glyph_mic(cv, row_well(cv, r, tint::MIC));
     let tx = r.x + TEXT_X;
     let tw = r.right() - 40.0 - tx;
-    cv.text("Микрофон", R::new(tx, r.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+    cv.text(tr("Микрофон"), R::new(tx, r.y + 10.0, tw, 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
     let m = &state.mic;
     let sub = if !state.mic_view.slot.ours {
-        "Шумодав, голос, плохая связь".to_string()
+        tr("Шумодав, голос, плохая связь").to_string()
     } else if !m.on {
-        "Эффекты выключены".to_string()
+        tr("Эффекты выключены").to_string()
     } else {
         let mut parts = Vec::new();
         if m.denoise {
-            parts.push("шумодав".to_string());
+            parts.push(tr("шумодав").to_string());
         }
         if m.pitch.abs() > 0.05 {
-            parts.push(format!("голос: {}", widgets::voice_name(m.pitch).to_lowercase()));
+            parts.push(tf!("голос: {}", tr(widgets::voice_name(m.pitch)).to_lowercase()));
         }
         if m.glitch_on {
-            parts.push("плохая связь".to_string());
+            parts.push(tr("плохая связь").to_string());
         }
         if parts.is_empty() {
-            "Включено".to_string()
+            tr("Включено").to_string()
         } else {
             let s = parts.join(", ");
             let mut c = s.chars();
@@ -434,9 +435,9 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     let mut lay = Layout::default();
     let mut y = y0;
 
-    cv.text("Микрофон", R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Микрофон"), R::new(x, y, w, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 46.0;
-    let intro = "Шумодав, голос и связь — сразу во всех программах.";
+    let intro = tr("Шумодав, голос и связь — сразу во всех программах.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
@@ -458,9 +459,9 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     widgets::glyph_mic(cv, row_well(cv, r0, tint::MIC));
     let right_w = if need_install {
         let label = match v.status {
-            FxStatus::Installing => "Установка…",
-            FxStatus::Outdated => "Обновить",
-            _ => "Установить",
+            FxStatus::Installing => tr("Установка…"),
+            FxStatus::Outdated => tr("Обновить##update"),
+            _ => tr("Установить"),
         };
         row_button(cv, ix, r0, label, MicHit::Install, busy, live, vp) + 26.0
     } else if installed {
@@ -473,7 +474,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     } else {
         16.0
     };
-    texts(cv, r0, "Эффекты микрофона", &status, right_w, if warn { theme::RED } else { theme::TEXT3 });
+    texts(cv, r0, tr("Эффекты микрофона"), &status, right_w, if warn { theme::RED } else { theme::TEXT3 });
     // live level under the status while it runs
     if v.status == FxStatus::Running && state.mic.on {
         let mr = R::new(r0.x + TEXT_X, r0.bottom() - 6.0, (r0.w - TEXT_X - right_w).max(40.0), 2.5);
@@ -485,8 +486,8 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
         let rr = R::new(x, y, w, ROW);
         row_sep(cv, rr);
         widgets::glyph_power(cv, row_well(cv, rr, tint::LOW));
-        let bw = row_button(cv, ix, rr, "Включить снова", MicHit::Retry, false, live, vp);
-        texts(cv, rr, "Эффект выключился сам", "Голос идёт как обычно", bw + 26.0, theme::TEXT3);
+        let bw = row_button(cv, ix, rr, tr("Включить снова"), MicHit::Retry, false, live, vp);
+        texts(cv, rr, tr("Эффект выключился сам"), tr("Голос идёт как обычно"), bw + 26.0, theme::TEXT3);
         y += ROW;
     }
     if show_mics {
@@ -496,16 +497,16 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
             row_sep(cv, rr);
             row_hover(cv, ix, grp, rr, h);
             let low = name.to_lowercase();
-            let headset = ["науш", "headphone", "headset", "гарнитур"].iter().any(|k| low.contains(k));
+            let headset = ["науш", "headphone", "headset", "гарнитур"].iter().any(|k| low.contains(k)); // no-i18n
             if headset {
                 widgets::glyph_headphones(cv, row_well(cv, rr, tint::HEADPHONES));
             } else {
                 widgets::glyph_mic(cv, row_well(cv, rr, tint::DEVICES));
             }
             let sub = match (*def, *id == chosen && installed) {
-                (true, true) => "По умолчанию · эффект здесь",
-                (false, true) => "Эффект здесь",
-                (true, false) => "По умолчанию в Windows",
+                (true, true) => tr("По умолчанию · эффект здесь"),
+                (false, true) => tr("Эффект здесь"),
+                (true, false) => tr("По умолчанию в Windows"),
                 (false, false) => "",
             };
             if sub.is_empty() {
@@ -527,8 +528,8 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     y += 10.0;
     if !installed {
         let n = match &v.slot.other {
-            Some(o) => format!("Встанет вместо {o}, удаление вернёт как было."),
-            None => "Один раз нужны права администратора.".to_string(),
+            Some(o) => tf!("Встанет вместо {}, удаление вернёт как было.", o),
+            None => tr("Один раз нужны права администратора.").to_string(),
         };
         y += note(cv, &n, x, y, w);
     }
@@ -540,14 +541,14 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     cv.push_layer(dim, None);
 
     // ---- noise suppression
-    section(cv, "ШУМОДАВ", x, y, w, None);
+    section(cv, tr("ШУМОДАВ"), x, y, w, None);
     y += 26.0;
     let grp = R::new(x, y, w, ROW * 2.0 + 54.0);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     let dr = R::new(x, y, w, ROW);
     row_hover(cv, ix, grp, dr, Hit::Mic(MicHit::Denoise));
     widgets::glyph_denoise(cv, row_well(cv, dr, tint::DENOISE));
-    texts(cv, dr, "Шумодав", "Клавиатура, вентилятор, улица", SWITCH_W + PIN_ROOM, theme::TEXT3);
+    texts(cv, dr, tr("Шумодав"), tr("Клавиатура, вентилятор, улица"), SWITCH_W + PIN_ROOM, theme::TEXT3);
     draw_switch(cv, dr.right() - SWITCH_W - 16.0, dr.cy(), mu.dn.v, ix.press_v(Hit::Mic(MicHit::Denoise)).max(0.0), false);
     if fx_live {
         ix.hit(dr.intersect(&vp), Hit::Mic(MicHit::Denoise));
@@ -560,7 +561,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     let dn_a = if m.denoise { 1.0 } else { 0.45 };
     cv.push_layer(dn_a, None);
     let pct = (mu.strength.v * 100.0).round() as i32;
-    cv.text("Сила", R::new(sr.x + 16.0, sr.y, 60.0, sr.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
+    cv.text(tr("Сила"), R::new(sr.x + 16.0, sr.y, 60.0, sr.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
     cv.text(&format!("{pct}%"), R::new(sr.right() - 60.0, sr.y, 44.0, sr.h), 13.0, Weight::Semibold, theme::TEXT2, Align::Right);
     let track = R::new(sr.x + 70.0, sr.cy() - 14.0, sr.w - 70.0 - 66.0, 28.0);
     let sh = Hit::Mic(MicHit::Strength);
@@ -574,13 +575,13 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     // mode
     let mr = R::new(x, y, w, 54.0);
     row_sep(cv, mr);
-    seg2(cv, ix, R::new(mr.x + 16.0, mr.y + 11.0, mr.w - 32.0, 32.0), ["Качество · 30 мс", "Быстро · 10 мс"], mu.dn_mode.v, [MicHit::DnMode(0), MicHit::DnMode(1)], fx_live, vp);
+    seg2(cv, ix, R::new(mr.x + 16.0, mr.y + 11.0, mr.w - 32.0, 32.0), [tr("Качество · 30 мс"), tr("Быстро · 10 мс")], mu.dn_mode.v, [MicHit::DnMode(0), MicHit::DnMode(1)], fx_live, vp);
     y += 54.0 + 10.0;
-    y += note(cv, "В Discord свой шумодав лучше выключить.", x, y, w);
+    y += note(cv, tr("В Discord свой шумодав лучше выключить."), x, y, w);
     y += 22.0;
 
     // ---- voice
-    section(cv, "ГОЛОС", x, y, w, None);
+    section(cv, tr("ГОЛОС"), x, y, w, None);
     y += 26.0;
     let card_h = ROW + MARKS_H + 54.0;
     let grp = R::new(x, y, w, card_h);
@@ -588,10 +589,10 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     let pr = R::new(x, y, w, ROW);
     widgets::glyph_pitch(cv, row_well(cv, pr, tint::PITCH));
     let st = mu.pitch.v;
-    let name = "Войсченджер";
-    let sub = if m.pitch.abs() < 0.05 { "Свой голос".to_string() } else { format!("{} · {}", widgets::voice_name(m.pitch), semitones(m.pitch)) };
+    let name = tr("Войсченджер");
+    let sub = if m.pitch.abs() < 0.05 { tr("Свой голос").to_string() } else { format!("{} · {}", tr(widgets::voice_name(m.pitch)), semitones(m.pitch)) };
     // right: "Сбросить" (when moved), the pin left of it
-    let label = "Сбросить";
+    let label = tr("Сбросить");
     let lw = cv.measure(label, 13.0, Weight::Semibold) + 20.0;
     let br = R::new(pr.right() - 16.0 - lw, pr.cy() - 14.0, lw, 28.0);
     let moved = m.pitch.abs() > 0.05;
@@ -638,20 +639,20 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     y += MARKS_H;
     let mr = R::new(x, y, w, 54.0);
     row_sep(cv, mr);
-    seg2(cv, ix, R::new(mr.x + 16.0, mr.y + 11.0, mr.w - 32.0, 32.0), ["Качество · 60 мс", "Быстро · 20 мс"], mu.pitch_mode.v, [MicHit::PitchMode(0), MicHit::PitchMode(1)], fx_live, vp);
+    seg2(cv, ix, R::new(mr.x + 16.0, mr.y + 11.0, mr.w - 32.0, 32.0), [tr("Качество · 60 мс"), tr("Быстро · 20 мс")], mu.pitch_mode.v, [MicHit::PitchMode(0), MicHit::PitchMode(1)], fx_live, vp);
     y += 54.0 + 10.0;
-    y += note(cv, "Быстрый — для разговора, качество — для сильных сдвигов.", x, y, w);
+    y += note(cv, tr("Быстрый — для разговора, качество — для сильных сдвигов."), x, y, w);
     y += 22.0;
 
     // ---- bad connection
-    section(cv, "ПЛОХАЯ СВЯЗЬ", x, y, w, None);
+    section(cv, tr("ПЛОХАЯ СВЯЗЬ"), x, y, w, None);
     y += 26.0;
     let grp = R::new(x, y, w, ROW * 2.0);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     let gr = R::new(x, y, w, ROW);
     row_hover(cv, ix, grp, gr, Hit::Mic(MicHit::Glitch));
     widgets::glyph_glitch(cv, row_well(cv, gr, tint::GLITCH));
-    texts(cv, gr, "Глюки связи", "Обрывы и робот в голосе", SWITCH_W + PIN_ROOM, theme::TEXT3);
+    texts(cv, gr, tr("Глюки связи"), tr("Обрывы и робот в голосе"), SWITCH_W + PIN_ROOM, theme::TEXT3);
     draw_switch(cv, gr.right() - SWITCH_W - 16.0, gr.cy(), mu.glitch.v, ix.press_v(Hit::Mic(MicHit::Glitch)).max(0.0), false);
     if fx_live {
         ix.hit(gr.intersect(&vp), Hit::Mic(MicHit::Glitch));
@@ -662,11 +663,11 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     row_sep(cv, lr);
     cv.push_layer(if m.glitch_on { 1.0 } else { 0.45 }, None);
     let word = match (mu.glitch_v.v * 4.0).round() as i32 {
-        0 => "Чуть-чуть",
-        1 => "Иногда",
-        2 => "Заметно",
-        3 => "Сильно",
-        _ => "Ужасно",
+        0 => tr("Чуть-чуть"),
+        1 => tr("Иногда"),
+        2 => tr("Заметно"),
+        3 => tr("Сильно"),
+        _ => tr("Ужасно"),
     };
     cv.text(word, R::new(lr.x + 16.0, lr.y, 86.0, lr.h), 13.0, Weight::Regular, theme::TEXT2, Align::Left);
     let track = R::new(lr.x + 100.0, lr.cy() - 14.0, lr.w - 100.0 - 16.0, 28.0);
@@ -685,15 +686,15 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
     cv.fill_rrect(hr, 16.0, theme::CELL);
     row_hover(cv, ix, hr, hr, Hit::Mic(MicHit::Listen));
     widgets::glyph_headphones(cv, row_well(cv, hr, tint::HEADPHONES));
-    let sub = if state.listening { "Слышишь себя в наушниках" } else { "Как тебя слышат другие" };
-    texts(cv, hr, "Послушать себя", sub, SWITCH_W + PIN_ROOM, theme::TEXT3);
+    let sub = if state.listening { tr("Слышишь себя в наушниках") } else { tr("Как тебя слышат другие") };
+    texts(cv, hr, tr("Послушать себя"), sub, SWITCH_W + PIN_ROOM, theme::TEXT3);
     draw_switch(cv, hr.right() - SWITCH_W - 16.0, hr.cy(), mu.listen.v, ix.press_v(Hit::Mic(MicHit::Listen)).max(0.0), false);
     if live {
         ix.hit(hr.intersect(&vp), Hit::Mic(MicHit::Listen));
     }
     pin_btn(cv, ix, hr, Hit::Mic(MicHit::Listen), Pin::Listen, state, vp, live);
     y += ROW + 10.0;
-    y += note(cv, "Без aobs голос идёт как обычно.", x, y, w);
+    y += note(cv, tr("Без aobs голос идёт как обычно."), x, y, w);
     y += 26.0;
 
     // ---- danger zone, last
@@ -706,13 +707,13 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, mu: &MicUi, state: &UiState, x:
         if can && hv + pv > 0.001 {
             cv.fill_rrect(rr, 16.0, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
         }
-        let (label, c) = if can { ("Убрать эффект из микрофона", theme::RED) } else { ("Убираю…", theme::TEXT2) };
+        let (label, c) = if can { (tr("Убрать эффект из микрофона"), theme::RED) } else { (tr("Убираю…"), theme::TEXT2) };
         cv.text(label, rr, 15.0, Weight::Regular, c, Align::Center);
         if live && can {
             ix.hit(rr.intersect(&vp), h);
         }
         y += 48.0 + 8.0;
-        y += note(cv, "Вернёт микрофон как было.", x, y, w);
+        y += note(cv, tr("Вернёт микрофон как было."), x, y, w);
         y += 20.0;
     }
     (y, lay)
@@ -723,7 +724,10 @@ fn semitones(st: f32) -> String {
     let sign = if st < 0.0 { "−" } else { "+" };
     let a = st.abs();
     if (a - a.round()).abs() > 0.01 {
-        return format!("{sign}{} полутона", format!("{a:.1}").replace('.', ","));
+        // decimal comma in Russian and Ukrainian, point in English
+        let num = format!("{a:.1}");
+        let num = if crate::i18n::get() == crate::i18n::Lang::En { num } else { num.replace('.', ",") };
+        return tf!("{}{} полутона", sign, num);
     }
     let n = a.round() as usize;
     format!("{sign}{n} {}", plural(n, "полутон", "полутона", "полутонов"))

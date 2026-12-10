@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::devices::hid;
+use crate::i18n::tr;
 
 /// `Remap::from` of a headset gesture: this, the number of presses at bit
 /// 20, then a press (`Btn`) per 3 bits from bit 0.
@@ -80,9 +81,9 @@ fn btn_name(b: u8) -> &'static str {
 /// "Громче · Тише", "Тише ×2".
 pub fn name_of(btns: &[u8]) -> String {
     if btns.len() > 1 && btns.iter().all(|b| *b == btns[0]) {
-        return format!("{} ×{}", btn_name(btns[0]), btns.len());
+        return format!("{} ×{}", tr(btn_name(btns[0])), btns.len());
     }
-    btns.iter().map(|b| btn_name(*b)).collect::<Vec<_>>().join(" · ")
+    btns.iter().map(|b| tr(btn_name(*b))).collect::<Vec<_>>().join(" · ")
 }
 
 pub fn name(code: u32) -> String {
@@ -107,7 +108,7 @@ pub fn set_recording(on: bool) {
         if let Ok(mut r) = RECORDED.lock() {
             *r = None;
         }
-        log_line("---- запись");
+        log_line("---- запись"); // no-i18n
     }
 }
 
@@ -383,8 +384,8 @@ mod tests {
             assert_eq!(decode(c), g);
         }
         assert!(!is_gesture(0xAF));
-        assert_eq!(name_of(&[DOWN, DOWN]), "Тише ×2");
-        assert_eq!(name_of(&[UP, DOWN]), "Громче · Тише");
+        assert_eq!(name_of(&[DOWN, DOWN]), "Тише ×2"); // no-i18n
+        assert_eq!(name_of(&[UP, DOWN]), "Громче · Тише"); // no-i18n
     }
 
     fn report(b: &mut Brain, usages: &[u16]) {

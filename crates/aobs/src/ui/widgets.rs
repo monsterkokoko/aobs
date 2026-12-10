@@ -23,7 +23,7 @@ pub fn master_tile(cv: &Canvas, r: R, on: f32, hover: f32, press: f32, subtitle:
 
     let tx = icx + ir + 12.0;
     let tw = r.right() - gfx::SWITCH_W - 16.0 - 10.0 - tx;
-    cv.text("Скрывать на демонстрации", R::new(tx, r.y + 13.0, tw, 22.0), 14.5, Weight::Semibold, theme::TEXT, Align::Left);
+    cv.text(crate::i18n::tr("Скрывать на демонстрации"), R::new(tx, r.y + 13.0, tw, 22.0), 14.5, Weight::Semibold, theme::TEXT, Align::Left);
     let sub_c = gfx::mix(theme::TEXT2, rgba(1.0, 1.0, 1.0, 0.82), onc);
     cv.text(subtitle, R::new(tx, r.y + 34.0, tw, 20.0), 12.0, Weight::Regular, sub_c, Align::Left);
 
@@ -63,12 +63,15 @@ pub mod tint {
     pub const DPI: Color = rgba(0.15, 0.58, 0.92, 0.92);
     pub const BLINK: Color = rgba(0.30, 0.68, 0.30, 0.92);
     pub const ISLAND: Color = rgba(0.24, 0.26, 0.32, 0.98);
+    pub const CHIME: Color = rgba(1.0, 0.22, 0.38, 0.92);
     pub const WAVE: Color = rgba(0.10, 0.60, 0.85, 0.92);
     pub const APPS: Color = rgba(0.20, 0.55, 0.95, 0.92);
     pub const ACTIONS: Color = rgba(0.95, 0.55, 0.15, 0.92);
     pub const MACRO: Color = rgba(0.88, 0.22, 0.35, 0.92);
     pub const FILES: Color = rgba(0.30, 0.62, 0.85, 0.92);
     pub const MEMORY: Color = rgba(0.20, 0.66, 0.50, 0.92);
+    pub const AGENTS: Color = rgba(0.62, 0.40, 0.95, 0.92);
+    pub const LANG: Color = rgba(0.12, 0.62, 0.72, 0.92);
     /// Low battery notice.
     pub const LOW: Color = rgba(0.92, 0.26, 0.22, 0.94);
     pub const MIC: Color = rgba(0.86, 0.30, 0.52, 0.92);
@@ -86,6 +89,14 @@ pub mod tint {
     pub const IGNORE: Color = rgba(0.86, 0.28, 0.32, 0.92);
     pub const PEEK: Color = rgba(0.40, 0.46, 0.62, 0.95);
     pub const LINE: Color = rgba(0.70, 0.52, 0.26, 0.92);
+    /// The sensors page and its numbers.
+    pub const SENSORS: Color = rgba(0.96, 0.40, 0.32, 0.92);
+    pub const CPU: Color = rgba(0.20, 0.55, 0.98, 0.92);
+    pub const RAM: Color = rgba(0.70, 0.38, 0.90, 0.92);
+    pub const GPU: Color = rgba(0.30, 0.74, 0.25, 0.92);
+    pub const DISK: Color = rgba(0.95, 0.62, 0.12, 0.92);
+    pub const NET: Color = rgba(0.10, 0.66, 0.82, 0.92);
+    pub const TEMP: Color = rgba(0.94, 0.33, 0.25, 0.92);
 }
 
 /// The separator above a row of an icon group.
@@ -134,12 +145,66 @@ pub fn glyph_launch(cv: &Canvas, r: R) {
     poly(cv, &[(px + tx * 3.6, py + ty * 3.6), (px + c * 3.2, py + sn * 3.2), (px - c * 3.2, py - sn * 3.2)]);
 }
 
+/// Language: a globe, its meridian and two parallels — one path, one stroke.
+pub fn glyph_globe(cv: &Canvas, r: R) {
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_POINT_2F, D2D_SIZE_F};
+    use windows::Win32::Graphics::Direct2D::{D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL, D2D1_SWEEP_DIRECTION_CLOCKWISE};
+    let (x, y) = (r.cx(), r.cy());
+    let (rad, mer) = (7.8_f32, 3.6_f32);
+    let p = |px: f32, py: f32| D2D_POINT_2F { x: px, y: py };
+    let half_arc = |to: D2D_POINT_2F, w: f32, h: f32| D2D1_ARC_SEGMENT {
+        point: to,
+        size: D2D_SIZE_F { width: w, height: h },
+        rotationAngle: 0.0,
+        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        arcSize: D2D1_ARC_SIZE_SMALL,
+    };
+    let k = rad * 0.42;
+    let half = (rad * rad - k * k).sqrt();
+    if let Some(geom) = cv.path(|s| unsafe {
+        // The outline and the meridian: each two half-ellipses, top to bottom and back.
+        for w in [rad, mer] {
+            s.BeginFigure(p(x, y - rad), D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddArc(&half_arc(p(x, y + rad), w, rad));
+            s.AddArc(&half_arc(p(x, y - rad), w, rad));
+            s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        for py in [y - k, y + k] {
+            s.BeginFigure(p(x - half, py), D2D1_FIGURE_BEGIN_HOLLOW);
+            s.AddLine(p(x + half, py));
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+        }
+    }) {
+        cv.stroke_path(&geom, theme::WHITE, 1.4);
+    }
+}
+
 /// Speaker with two sound waves.
 pub fn glyph_speaker(cv: &Canvas, r: R) {
     let (x, y) = (r.cx() - 2.5, r.cy());
     poly(cv, &[(x - 6.0, y - 2.6), (x - 3.0, y - 2.6), (x + 1.2, y - 6.6), (x + 1.2, y + 6.6), (x - 3.0, y + 2.6), (x - 6.0, y + 2.6)]);
     cv.arc(x + 2.0, y, 3.6, -50.0, 50.0, theme::WHITE, 1.5);
     cv.arc(x + 2.0, y, 7.0, -50.0, 50.0, theme::WHITE, 1.5);
+}
+
+/// Switch sound: a little bell with its clapper.
+pub fn glyph_chime(cv: &Canvas, r: R) {
+    use windows::Win32::Graphics::Direct2D::Common::{D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F};
+    let (cx, cy) = (r.cx(), r.cy() - 0.5);
+    let p = |x: f32, y: f32| D2D_POINT_2F { x: cx + x, y: cy + y };
+    let seg = |a, b, c| D2D1_BEZIER_SEGMENT { point1: a, point2: b, point3: c };
+    if let Some(g) = cv.path(|s| unsafe {
+        s.BeginFigure(p(-6.5, 4.5), D2D1_FIGURE_BEGIN_FILLED);
+        s.AddBezier(&seg(p(-5.0, 3.0), p(-5.0, 1.0), p(-5.0, -1.0)));
+        s.AddBezier(&seg(p(-5.0, -5.0), p(-2.8, -7.0), p(0.0, -7.0)));
+        s.AddBezier(&seg(p(2.8, -7.0), p(5.0, -5.0), p(5.0, -1.0)));
+        s.AddBezier(&seg(p(5.0, 1.0), p(5.0, 3.0), p(6.5, 4.5)));
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) {
+        cv.fill_path(&g, theme::WHITE);
+    }
+    cv.fill_circle(cx, cy + 6.6, 1.9, theme::WHITE);
+    cv.fill_circle(cx, cy - 7.6, 1.2, theme::WHITE);
 }
 
 /// Cursor crossing: a low "water" square and a higher empty one; the pointer
@@ -388,17 +453,25 @@ pub fn glyph_import(cv: &Canvas, r: R) {
 
 /// A site: a globe.
 pub fn glyph_link(cv: &Canvas, r: R) {
+    // Two links of a chain, slanting up to the right, each through the other.
     let (x, y) = (r.cx(), r.cy());
-    cv.arc(x, y, 7.5, 0.0, 360.0, theme::WHITE, 1.5);
-    cv.line(x - 7.5, y, x + 7.5, y, theme::WHITE, 1.2);
-    // The meridian: an upright ellipse.
-    let pts: Vec<(f32, f32)> = (0..=32)
-        .map(|i| {
-            let a = i as f32 / 32.0 * std::f32::consts::TAU;
-            (x + a.cos() * 3.4, y + a.sin() * 7.5)
-        })
-        .collect();
-    cv.polyline(&pts, theme::WHITE, 1.2);
+    let a = -std::f32::consts::FRAC_PI_4;
+    let (dx, dy) = (a.cos(), a.sin());
+    let (half, rad) = (2.6_f32, 3.3_f32);
+    for off in [-3.0_f32, 3.0] {
+        let (cx, cy) = (x + dx * off, y + dy * off);
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(42);
+        // Round end ahead, then the round end behind: a capsule.
+        for (end, from) in [(half, a - std::f32::consts::FRAC_PI_2), (-half, a + std::f32::consts::FRAC_PI_2)] {
+            let (ex, ey) = (cx + dx * end, cy + dy * end);
+            for i in 0..=20 {
+                let t = from + i as f32 / 20.0 * std::f32::consts::PI;
+                pts.push((ex + t.cos() * rad, ey + t.sin() * rad));
+            }
+        }
+        pts.push(pts[0]);
+        cv.polyline(&pts, theme::WHITE, 1.8);
+    }
 }
 
 /// Typed text: a capital T over a line.
@@ -431,10 +504,35 @@ pub fn glyph_blink(cv: &Canvas, r: R) {
 
 /// Shown at the top of the screen: the edge with an island hanging off it.
 pub fn glyph_island(cv: &Canvas, r: R) {
+    use windows::Win32::Graphics::Direct2D::Common::*;
     let (x, y) = (r.cx(), r.cy());
-    cv.line(x - 9.5, y - 5.5, x + 9.5, y - 5.5, theme::WHITE, 1.5);
-    cv.fill_rrect(R::new(x - 6.5, y - 6.0, 13.0, 9.0), 4.5, theme::WHITE);
-    cv.fill_circle(x - 2.6, y - 1.5, 1.6, gfx::rgba(0.0, 0.0, 0.0, 0.45));
+    // The screen edge, and a notch like a real one hanging off it: straight
+    // sides, a flat bottom with small soft corners, concave shoulders.
+    let t = y - 4.2;
+    cv.line(x - 9.5, t, x + 9.5, t, theme::WHITE, 1.5);
+    let (x0, x1) = (x - 7.5, x + 7.5);
+    let (top, lb, bot) = (t - 0.75, t + 0.75, t + 9.0);
+    let (rad, sh, k) = (2.4_f32, 1.8_f32, 0.4_f32);
+    let p = |x: f32, y: f32| D2D_POINT_2F { x, y };
+    let curve = |s: &windows::Win32::Graphics::Direct2D::ID2D1GeometrySink, a: D2D_POINT_2F, b: D2D_POINT_2F, c: D2D_POINT_2F| unsafe {
+        s.AddBezier(&D2D1_BEZIER_SEGMENT { point1: a, point2: b, point3: c });
+    };
+    if let Some(geom) = cv.path(|s| unsafe {
+        s.BeginFigure(p(x0 - sh, top), D2D1_FIGURE_BEGIN_FILLED);
+        s.AddLine(p(x0 - sh, lb));
+        curve(s, p(x0 - sh * k, lb), p(x0, lb + sh * k), p(x0, lb + sh));
+        s.AddLine(p(x0, bot - rad));
+        curve(s, p(x0, bot - rad * k), p(x0 + rad * k, bot), p(x0 + rad, bot));
+        s.AddLine(p(x1 - rad, bot));
+        curve(s, p(x1 - rad * k, bot), p(x1, bot - rad * k), p(x1, bot - rad));
+        s.AddLine(p(x1, lb + sh));
+        curve(s, p(x1, lb + sh * k), p(x1 + sh * k, lb), p(x1 + sh, lb));
+        s.AddLine(p(x1 + sh, top));
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+    }) {
+        cv.fill_path(&geom, theme::WHITE);
+    }
+    cv.fill_circle(x, (lb + bot) * 0.5, 1.5, gfx::rgba(0.0, 0.0, 0.0, 0.45));
 }
 
 /// A light running over the keys: a wave.
@@ -594,16 +692,10 @@ pub fn glyph_profile(cv: &Canvas, r: R, icon: &str) {
     }
 }
 
-/// Russian plural: 1 окно, 2 окна, 5 окон.
+/// The word for `n` things in the current language, given in Russian:
+/// 1 окно, 2 окна, 5 окон.
 pub fn plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
-    let (m10, m100) = (n % 10, n % 100);
-    if m10 == 1 && m100 != 11 {
-        one
-    } else if (2..=4).contains(&m10) && !(12..=14).contains(&m100) {
-        few
-    } else {
-        many
-    }
+    crate::i18n::plural(n, one, few, many)
 }
 
 /// Microphone: a capsule on a stand.
@@ -656,7 +748,7 @@ pub const VOICES: [(f32, &str); 6] = [(-12.0, "Великан"), (-5.0, "Муж�
 /// Name of the voice nearest to `st` semitones (the pitch slider's pictures).
 pub fn voice_name(st: f32) -> &'static str {
     if st.abs() < 0.05 {
-        return "свой";
+        return crate::i18n::tr("свой");
     }
     let mut best = (f32::MAX, "свой");
     for (v, name) in VOICES {
@@ -665,7 +757,7 @@ pub fn voice_name(st: f32) -> &'static str {
             best = (d, name);
         }
     }
-    best.1
+    crate::i18n::tr(best.1)
 }
 
 /// A horizontal slider: track, filled part from `from` (0..1) to `v`, knob.
@@ -772,4 +864,114 @@ pub fn glyph_line(cv: &Canvas, r: R) {
     cv.push_layer(0.55, None);
     cv.fill_rrect(R::new(x - 9.0, y - 1.0, 18.0, 6.5), 1.6, theme::WHITE);
     cv.pop_layer();
+}
+
+/// Sensors: a gauge with its needle.
+pub fn glyph_gauge(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy() + 2.0);
+    cv.arc(x, y, 8.0, 150.0, 390.0, theme::WHITE, 1.6);
+    let a = (-55.0_f32).to_radians();
+    cv.line(x, y, x + a.cos() * 6.0, y + a.sin() * 6.0, theme::WHITE, 1.7);
+    cv.fill_circle(x, y, 1.9, theme::WHITE);
+}
+
+/// A closed outline through `pts`, offset by (x, y).
+fn outline(cv: &Canvas, x: f32, y: f32, pts: &[(f32, f32)], width: f32) {
+    let mut v: Vec<(f32, f32)> = pts.iter().map(|&(a, b)| (x + a, y + b)).collect();
+    v.push(v[0]);
+    v.push(v[1]);
+    cv.polyline(&v, theme::WHITE, width);
+}
+
+/// Memory: a stick with notches in its sides, four chips and the contacts
+/// below, split by the key.
+pub fn glyph_ram(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy() - 1.0);
+    #[rustfmt::skip]
+    outline(cv, x, y, &[
+        (-10.0, -5.5), (10.0, -5.5), (10.0, -2.6), (8.9, -2.6), (8.9, -0.4), (10.0, -0.4),
+        (10.0, 3.0), (-10.0, 3.0), (-10.0, -0.4), (-8.9, -0.4), (-8.9, -2.6), (-10.0, -2.6),
+    ], 1.4);
+    for i in 0..4 {
+        cv.fill_rrect(R::new(x - 7.0 + i as f32 * 3.8, y - 3.2, 2.6, 4.2), 0.6, theme::WHITE);
+    }
+    for px in [-8.2, -5.9, -3.6, -1.3, 1.0, 5.6, 7.9] {
+        cv.fill_rect(R::new(x + px - 0.65, y + 3.0, 1.3, 2.6), theme::WHITE);
+    }
+}
+
+/// Freeing memory: a big four-point sparkle and two small ones.
+pub fn glyph_purge(cv: &Canvas, r: R) {
+    let star = |x: f32, y: f32, a: f32| {
+        let k = a * 0.26;
+        poly(cv, &[(x, y - a), (x + k, y - k), (x + a, y), (x + k, y + k), (x, y + a), (x - k, y + k), (x - a, y), (x - k, y - k)]);
+    };
+    let (x, y) = (r.cx(), r.cy());
+    star(x - 2.2, y + 1.6, 7.4);
+    star(x + 5.8, y - 5.6, 3.6);
+    star(x + 6.4, y + 5.8, 2.4);
+}
+
+/// Graphics card: the bracket, the shroud with a big fan and vents, and the
+/// slot contacts below.
+pub fn glyph_gpu(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.polyline(&[(x - 8.6, y - 7.2), (x - 10.6, y - 7.2), (x - 10.6, y + 7.6)], theme::WHITE, 1.4);
+    #[rustfmt::skip]
+    outline(cv, x, y, &[
+        (-8.4, -5.8), (8.6, -5.8), (10.6, -3.8), (10.6, 2.8), (7.6, 2.8), (6.6, 4.6), (-8.4, 4.6),
+    ], 1.4);
+    let (fx, fy, fr) = (x + 4.7, y - 1.5, 3.8);
+    cv.arc(fx, fy, fr, 0.0, 360.0, theme::WHITE, 1.2);
+    for k in 0..4 {
+        let a = k as f32 * 90.0 + 20.0;
+        let p = |d: f32, rad: f32| {
+            let t = (a + d).to_radians();
+            (fx + t.cos() * rad, fy + t.sin() * rad)
+        };
+        cv.polyline(&[p(0.0, 0.8), p(30.0, 1.9), p(70.0, 2.8)], theme::WHITE, 1.1);
+    }
+    cv.fill_circle(fx, fy, 1.1, theme::WHITE);
+    for i in 0..3 {
+        cv.fill_rrect(R::new(x - 6.4, y - 3.8 + i as f32 * 2.3, 5.0, 1.2), 0.6, theme::WHITE);
+    }
+    cv.fill_rect(R::new(x - 6.2, y + 4.6, 5.0, 1.8), theme::WHITE);
+    cv.fill_rect(R::new(x - 0.2, y + 4.6, 3.6, 1.8), theme::WHITE);
+}
+
+/// Disk: a drive with its light.
+pub fn glyph_disk(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.stroke_rrect(R::new(x - 8.5, y - 6.0, 17.0, 12.0), 2.4, theme::WHITE, 1.4);
+    cv.line(x - 8.0, y + 1.0, x + 8.0, y + 1.0, theme::WHITE, 1.2);
+    cv.fill_circle(x + 4.6, y + 3.6, 1.2, theme::WHITE);
+    cv.line(x - 5.0, y + 3.6, x + 0.5, y + 3.6, theme::WHITE, 1.2);
+}
+
+/// Network: an arrow down and an arrow up.
+pub fn glyph_net(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.line(x - 3.5, y - 7.0, x - 3.5, y + 5.0, theme::WHITE, 1.6);
+    poly(cv, &[(x - 3.5, y + 8.0), (x - 7.2, y + 3.6), (x + 0.2, y + 3.6)]);
+    cv.line(x + 3.5, y + 7.0, x + 3.5, y - 5.0, theme::WHITE, 1.6);
+    poly(cv, &[(x + 3.5, y - 8.0), (x - 0.2, y - 3.6), (x + 7.2, y - 3.6)]);
+}
+
+/// Temperature: a thermometer, `level` 0..1 how far it's filled.
+pub fn glyph_thermo(cv: &Canvas, r: R, level: f32) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.stroke_rrect(R::new(x - 2.6, y - 8.6, 5.2, 12.0), 2.6, theme::WHITE, 1.4);
+    cv.fill_circle(x, y + 5.0, 3.9, theme::WHITE);
+    let top = y + 2.0 - 8.0 * level.clamp(0.15, 1.0);
+    cv.fill_rrect(R::new(x - 1.0, top, 2.0, y + 4.0 - top), 1.0, theme::WHITE);
+}
+
+/// A small meter at the right of a row (where a battery would be): 0..1.
+pub fn meter(cv: &Canvas, x: f32, cy: f32, level: f32, c: gfx::Color) {
+    let body = R::new(x, cy - 3.0, 25.0, 6.0);
+    cv.fill_rrect(body, 3.0, rgba(1.0, 1.0, 1.0, 0.12));
+    let w = body.w * level.clamp(0.0, 1.0);
+    if w > 0.5 {
+        cv.fill_rrect(R::new(body.x, body.y, w.max(6.0), body.h), 3.0, c);
+    }
 }

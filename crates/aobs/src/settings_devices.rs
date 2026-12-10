@@ -12,6 +12,7 @@ use crate::devices::{self as devs, aula, Device, Kind};
 use crate::mediakeys::{self, Press, Turn};
 use crate::ui::devart;
 use crate::ui::widgets::PROFILES;
+use crate::i18n::tr;
 
 /// The card's width on this page (less on a small screen).
 pub const WIDE: f32 = 1010.0;
@@ -58,8 +59,19 @@ pub enum DevHit {
     Apps,
     Delete,
     Auto,
+    /// The "Переключение в челке" switch.
+    BindIsland,
+    /// The "Звук переключения" switch.
+    BindSound,
+    /// What a program's key does while its window is in front (a click:
+    /// the next choice).
+    BindFocused(u32),
+    /// The small button on a bind: copy it into other profiles.
+    BindCopy(u32),
     Indicate,
     Turn,
+    /// How many knob steps switch a track.
+    Ticks,
     Press,
     /// A key / mouse button (drawing, callout or row): what it does.
     Bind(u32),
@@ -132,9 +144,16 @@ pub enum Pick {
     Apps,
     Indicate,
     Turn,
+    Ticks,
     Press,
     /// What a key / mouse button does.
     Bind(u32),
+    /// Which program it starts: the apps the settings know, or any file.
+    Run(u32),
+    /// The other profiles where the key does the same.
+    Copy(u32),
+    /// What a program's key does while its window is in front.
+    Focused(u32),
 }
 
 /// Reading keys: the key to replace then what it sends (`From`, `To`), or
@@ -188,12 +207,12 @@ fn nav_list(state: &UiState) -> Vec<Nav> {
         .map(|(i, d)| Nav { id: d.id.clone(), name: short_name(&d.name).to_string(), kind: d.kind, dev: Some(i) })
         .collect();
     if !state.devices.iter().any(|d| d.kind == Kind::Keyboard) {
-        v.push(Nav { id: ANY_KB.into(), name: "Клавиатура".into(), kind: Kind::Keyboard, dev: None });
+        v.push(Nav { id: ANY_KB.into(), name: tr("Клавиатура").into(), kind: Kind::Keyboard, dev: None });
     }
     if !state.devices.iter().any(|d| d.kind == Kind::Mouse) {
-        v.push(Nav { id: ANY_MOUSE.into(), name: "Мышь".into(), kind: Kind::Mouse, dev: None });
+        v.push(Nav { id: ANY_MOUSE.into(), name: tr("Мышь").into(), kind: Kind::Mouse, dev: None });
     }
-    v.push(Nav { id: NAV_PROFILES.into(), name: "Профили".into(), kind: Kind::Other, dev: None });
+    v.push(Nav { id: NAV_PROFILES.into(), name: tr("Профили").into(), kind: Kind::Other, dev: None });
     v
 }
 
@@ -218,6 +237,8 @@ pub struct DevUi {
     /// Selection ring, sliding between the profile tiles.
     pub sel: Anim,
     pub auto_sw: Anim,
+    pub binds_sw: Anim,
+    pub sound_sw: Anim,
     /// The chosen sidebar entry (device id, or `NAV_PROFILES`).
     pub nav: String,
     /// Highlight sliding between sidebar entries.
@@ -270,6 +291,8 @@ impl DevUi {
             capture: Capture::Off,
             sel: Anim::new(state.profile_now as f32, 0.34, 0.82),
             auto_sw: Anim::new(if state.dev_cfg.auto_apps { 1.0 } else { 0.0 }, 0.34, 0.8),
+            binds_sw: Anim::new(if state.dev_cfg.indicate_binds { 1.0 } else { 0.0 }, 0.34, 0.8),
+            sound_sw: Anim::new(if state.dev_cfg.bind_sound { 1.0 } else { 0.0 }, 0.34, 0.8),
             nav: String::new(),
             nav_a: Anim::new(0.0, 0.34, 0.86),
             tab: [0, 0],
@@ -497,6 +520,14 @@ impl DevUi {
         self.set_capture(Capture::Off);
     }
 
+    /// Back: from the program list to the key's menu, else out.
+    pub fn back_pick(&mut self) {
+        match self.pick {
+            Some(Pick::Run(from)) => self.open_pick(Pick::Bind(from)),
+            _ => self.close_pick(),
+        }
+    }
+
     pub fn close_pick(&mut self) {
         self.pick_t.set(0.0);
         if matches!(self.capture, Capture::Combo(_) | Capture::Text(..) | Capture::Macro(_)) {
@@ -557,7 +588,7 @@ impl DevUi {
                 return false;
             }
         }
-        set_bind(&mut cfg, 0, code, Some(Remap { from: code, to: 0, mods: 0, act }));
+        set_bind(&mut cfg, 0, code, Some(Remap { from: code, to: 0, mods: 0, act, ..Default::default() }));
         out.push(UiAction::SetDevices(cfg));
         self.set_capture(Capture::Off);
         true
@@ -593,6 +624,12 @@ impl DevUi {
         if !ix.is_pressed(Hit::Dev(DevHit::Auto)) {
             self.auto_sw.set_bool(state.dev_cfg.auto_apps);
         }
+        if !ix.is_pressed(Hit::Dev(DevHit::BindIsland)) {
+            self.binds_sw.set_bool(state.dev_cfg.indicate_binds);
+        }
+        if !ix.is_pressed(Hit::Dev(DevHit::BindSound)) {
+            self.sound_sw.set_bool(state.dev_cfg.bind_sound);
+        }
         if self.pick.is_some() && self.pick_t.to < 0.5 && self.pick_t.v < 0.02 {
             self.pick = None;
         }
@@ -620,6 +657,8 @@ impl DevUi {
         self.tab_a.set(self.tab[k] as f32);
         let mut m = self.sel.step(dt);
         m |= self.auto_sw.step(dt);
+        m |= self.binds_sw.step(dt);
+        m |= self.sound_sw.step(dt);
         if !ix.is_pressed(Hit::Dev(DevHit::Onboard)) {
             self.onboard_sw.set_bool(state.dev_cfg.onboard.contains(&self.nav));
         }
@@ -691,7 +730,7 @@ impl DevUi {
                 let mut p = cfg.profiles[pi].clone();
                 let icon = PROFILES.iter().find(|l| !cfg.profiles.iter().any(|q| q.icon == l.0)).unwrap_or(&PROFILES[1]);
                 p.icon = icon.0.into();
-                p.name = unique_name(&cfg, icon.1, usize::MAX);
+                p.name = unique_name(&cfg, tr(icon.1), usize::MAX);
                 p.apps.clear();
                 cfg.profiles.push(p);
                 cfg.active = cfg.profiles.len() - 1;
@@ -745,9 +784,9 @@ impl DevUi {
                 let old = PROFILES.iter().find(|l| l.0 == cur_icon);
                 // A name that only said what the old look was follows the new one.
                 let t = m.name.trim();
-                let auto = t.is_empty() || old.is_some_and(|l| t == l.1 || t.strip_prefix(l.1).is_some_and(|r| r.trim().parse::<u32>().is_ok()));
+                let auto = t.is_empty() || old.is_some_and(|l| [l.1, tr(l.1)].iter().any(|n| t == *n || t.strip_prefix(n).is_some_and(|r| r.trim().parse::<u32>().is_ok())));
                 if auto {
-                    m.name = look.1.into();
+                    m.name = tr(look.1).into();
                     m.fresh = true;
                 }
                 cfg.profiles[i].icon = look.0.into();
@@ -781,10 +820,21 @@ impl DevUi {
                 cfg.auto_apps = !cfg.auto_apps;
                 self.auto_sw.set_bool(cfg.auto_apps);
             }
+            DevHit::BindIsland => {
+                cfg.indicate_binds = !cfg.indicate_binds;
+                self.binds_sw.set_bool(cfg.indicate_binds);
+            }
+            DevHit::BindCopy(from) => self.open_pick(Pick::Copy(from)),
+            DevHit::BindFocused(from) => self.open_pick(Pick::Focused(from)),
+            DevHit::BindSound => {
+                cfg.bind_sound = !cfg.bind_sound;
+                self.sound_sw.set_bool(cfg.bind_sound);
+            }
             DevHit::Icon => self.open_pick(Pick::Icon),
             DevHit::Apps => self.open_pick(Pick::Apps),
             DevHit::Indicate => self.open_pick(Pick::Indicate),
             DevHit::Turn => self.open_pick(Pick::Turn),
+            DevHit::Ticks => self.open_pick(Pick::Ticks),
             DevHit::Press => self.open_pick(Pick::Press),
             DevHit::Bind(vk) => self.open_pick(Pick::Bind(vk)),
             DevHit::RemapAdd => {
@@ -799,6 +849,8 @@ impl DevUi {
                 let from = cfg.profiles[pi].remaps.get(i as usize)?.from;
                 set_bind(&mut cfg, pi, from, None);
             }
+            // The one shown again: Fn+\ on the board may have changed it.
+            DevHit::Mode(m) if cfg.profiles[pi].light[0] == m => return Some(UiAction::Relight),
             DevHit::Mode(m) => cfg.profiles[pi].light[0] = m,
             DevHit::Bright(b) => cfg.profiles[pi].light[1] = b.min(4),
             DevHit::Speed(s) => cfg.profiles[pi].light[2] = s.min(4),
@@ -877,8 +929,8 @@ impl DevUi {
                 let Some(Pick::Bind(from)) = self.pick else { return None };
                 let r = match h {
                     DevHit::PadKey(vk) if vk as u32 == from => None,
-                    DevHit::PadKey(vk) => Some(Remap { from, to: vk as u32, mods: 0, act: String::new() }),
-                    DevHit::PadTap(vk) => Some(Remap { from, to: 0, mods: 0, act: format!("tap:{vk}") }),
+                    DevHit::PadKey(vk) => Some(Remap { from, to: vk as u32, mods: 0, act: String::new(), ..Default::default() }),
+                    DevHit::PadTap(vk) => Some(Remap { from, to: 0, mods: 0, act: format!("tap:{vk}"), ..Default::default() }),
                     _ => None,
                 };
                 set_bind(&mut cfg, pi, from, r);
@@ -893,7 +945,7 @@ impl DevUi {
                     Pick::Icon => {
                         let look = PROFILES.iter().find(|l| l.0 == o.id)?;
                         let old = cfg.profiles[pi].name.clone();
-                        let name = unique_name(&state.dev_cfg, look.1, pi);
+                        let name = unique_name(&state.dev_cfg, tr(look.1), pi);
                         cfg.profiles[pi].icon = look.0.into();
                         cfg.profiles[pi].name = name.clone();
                         // Keys that switch to it follow the new name.
@@ -905,6 +957,16 @@ impl DevUi {
                                 }
                             }
                         }
+                    }
+                    Pick::Focused(from) => {
+                        let r = cfg.profiles[pi].remaps.iter_mut().find(|r| r.from == from && r.act.starts_with("run:"))?;
+                        r.focused = o.id.clone();
+                    }
+                    Pick::Copy(from) => {
+                        close = false;
+                        let j: usize = o.id.parse().ok()?;
+                        let rm = bind_of(&cfg.profiles[pi], from).cloned()?;
+                        set_bind(&mut cfg, j, from, (!o.on).then_some(rm));
                     }
                     Pick::Apps => {
                         close = false;
@@ -936,15 +998,26 @@ impl DevUi {
                         }
                     }
                     Pick::Turn => cfg.profiles[pi].knob_turn = o.id.clone(),
+                    Pick::Ticks => cfg.profiles[pi].knob_ticks = o.id.parse().ok()?,
                     Pick::Press => {
                         // A key-like bind on the knob gives way to the press chosen.
                         set_bind(&mut cfg, pi, mediakeys::KNOB_PRESS, None);
                         cfg.profiles[pi].knob_press = o.id.clone();
                     }
+                    Pick::Run(from) => match o.id.strip_prefix("app:").and_then(|i| i.parse::<usize>().ok()) {
+                        Some(i) => {
+                            let path = rows.get(i).and_then(|r| r.app.path.clone())?;
+                            set_run(&mut cfg, pi, from, path);
+                        }
+                        None => {
+                            self.ask_file = Some(from);
+                            return None;
+                        }
+                    },
                     Pick::Bind(from) => match o.id.as_str() {
                         "default" => set_bind(&mut cfg, pi, from, None),
                         "run" => {
-                            self.ask_file = Some(from);
+                            self.open_pick(Pick::Run(from));
                             return None;
                         }
                         "url" | "text" => {
@@ -980,9 +1053,9 @@ impl DevUi {
                             let r = if let Some(k) = id.strip_prefix("keys:") {
                                 let mut it = k.split(':').map(|x| x.parse::<u32>().unwrap_or(0));
                                 let (to, mods) = (it.next().unwrap_or(0), it.next().unwrap_or(0) as u8);
-                                Remap { from, to, mods, act: String::new() }
+                                Remap { from, to, mods, act: String::new(), ..Default::default() }
                             } else {
-                                Remap { from, to: 0, mods: 0, act: id.to_string() }
+                                Remap { from, to: 0, mods: 0, act: id.to_string(), ..Default::default() }
                             };
                             set_bind(&mut cfg, pi, from, Some(r));
                         }
@@ -1039,7 +1112,7 @@ impl DevUi {
                 cfg.fix();
                 let pi = state.profile_now.min(cfg.profiles.len() - 1);
                 let same = vk == from && mods == 0;
-                set_bind(&mut cfg, pi, from, (!same).then(|| Remap { from, to: vk, mods, act: String::new() }));
+                set_bind(&mut cfg, pi, from, (!same).then(|| Remap { from, to: vk, mods, act: String::new(), ..Default::default() }));
                 out.push(UiAction::SetDevices(cfg));
                 self.set_capture(Capture::Off);
                 if combo {
@@ -1090,7 +1163,7 @@ impl DevUi {
         cfg.fix();
         let pi = state.profile_now.min(cfg.profiles.len() - 1);
         let act = format!("{}:{t}", if url { "url" } else { "text" });
-        set_bind(&mut cfg, pi, from, Some(Remap { from, to: 0, mods: 0, act }));
+        set_bind(&mut cfg, pi, from, Some(Remap { from, to: 0, mods: 0, act, ..Default::default() }));
         self.close_pick();
         (cfg != state.dev_cfg).then_some(UiAction::SetDevices(cfg))
     }
@@ -1131,9 +1204,9 @@ impl DevUi {
         let mut cfg = state.dev_cfg.clone();
         cfg.fix();
         let pi = state.profile_now.min(cfg.profiles.len() - 1);
-        let name = (1..).map(|i| format!("Макрос {i}")).find(|n| !cfg.macros.iter().any(|m| m.name == *n)).unwrap_or_default();
+        let name = (1..).map(|i| tf!("Макрос {}", i)).find(|n| !cfg.macros.iter().any(|m| m.name == *n)).unwrap_or_default();
         cfg.macros.push(crate::config::Macro { name: name.clone(), steps, repeat: "once".into() });
-        set_bind(&mut cfg, pi, from, Some(Remap { from, to: 0, mods: 0, act: format!("macro:{name}") }));
+        set_bind(&mut cfg, pi, from, Some(Remap { from, to: 0, mods: 0, act: format!("macro:{name}"), ..Default::default() }));
         (cfg != state.dev_cfg).then_some(UiAction::SetDevices(cfg))
     }
 
@@ -1142,7 +1215,7 @@ impl DevUi {
         let mut cfg = state.dev_cfg.clone();
         cfg.fix();
         let pi = state.profile_now.min(cfg.profiles.len() - 1);
-        set_bind(&mut cfg, pi, from, Some(Remap { from, to: 0, mods: 0, act: format!("run:{path}") }));
+        set_run(&mut cfg, pi, from, path);
         self.close_pick();
         (cfg != state.dev_cfg).then_some(UiAction::SetDevices(cfg))
     }
@@ -1150,12 +1223,16 @@ impl DevUi {
     /// The picker's header title.
     pub fn pick_title(&self) -> String {
         match self.pick {
-            Some(Pick::Icon) => "Значок".into(),
-            Some(Pick::Apps) => "Приложения".into(),
-            Some(Pick::Indicate) => "Показ".into(),
-            Some(Pick::Turn) => "Поворот крутилки".into(),
-            Some(Pick::Press) => "Нажатие".into(),
+            Some(Pick::Icon) => tr("Значок").into(),
+            Some(Pick::Apps) => tr("Приложения").into(),
+            Some(Pick::Indicate) => tr("Показ").into(),
+            Some(Pick::Turn) => tr("Поворот крутилки").into(),
+            Some(Pick::Ticks) => tr("Чувствительность").into(),
+            Some(Pick::Press) => tr("Нажатие").into(),
             Some(Pick::Bind(vk)) => mediakeys::key_name(vk, 0),
+            Some(Pick::Run(_)) => tr("Программа").into(),
+            Some(Pick::Copy(_)) => tr("В другие профили").into(),
+            Some(Pick::Focused(_)) => tr("Если окно уже впереди").into(),
             None => String::new(),
         }
     }
@@ -1163,8 +1240,19 @@ impl DevUi {
 
 /// Set what key / button `from` does in profile `pi` (`None`: as usual).
 /// Profile switches live in every profile at once, so the same key
-/// switches back and forth.
+/// switches back and forth. A switch's bind goes to the other profiles
+/// too, where the key is free (or still holds this one's old bind); taken
+/// off, it goes only here.
+/// Key `from` starts `path`; a program it started before passes on what the
+/// key does while the window is in front.
+fn set_run(cfg: &mut DevicesCfg, pi: usize, from: u32, path: String) {
+    let focused = bind_of(&cfg.profiles[pi], from).filter(|r| r.act.starts_with("run:")).map(|r| r.focused.clone()).unwrap_or_default();
+    set_bind(cfg, pi, from, Some(Remap { from, act: format!("run:{path}"), focused, ..Default::default() }));
+}
+
 fn set_bind(cfg: &mut DevicesCfg, pi: usize, from: u32, r: Option<Remap>) {
+    let old = bind_of(&cfg.profiles[pi], from).cloned();
+    let r_pin = r.clone().filter(|r| r.act.starts_with(mediakeys::PIN_PRE));
     let global = |r: &Remap| r.act.starts_with("profile:");
     let was_global = cfg.profiles[pi].remaps.iter().any(|x| x.from == from && global(x));
     let now_global = r.as_ref().is_some_and(global);
@@ -1181,6 +1269,15 @@ fn set_bind(cfg: &mut DevicesCfg, pi: usize, from: u32, r: Option<Remap>) {
             }
         } else {
             cfg.profiles[pi].remaps.push(r);
+        }
+    }
+    if let Some(r) = r_pin {
+        for (j, q) in cfg.profiles.iter_mut().enumerate() {
+            let theirs = q.remaps.iter().find(|x| x.from == from);
+            if j != pi && (theirs.is_none() || theirs == old.as_ref()) {
+                q.remaps.retain(|x| x.from != from);
+                q.remaps.push(r.clone());
+            }
         }
     }
 }
@@ -1208,6 +1305,10 @@ fn next_repeat(r: &str) -> &'static str {
     let i = REPEATS.iter().position(|x| x.0 == r).unwrap_or(0);
     REPEATS[(i + 1) % REPEATS.len()].0
 }
+
+/// A program's key pressed while its window is in front (`Remap::focused`).
+const FOCUSED: [(&str, &str); 3] = [("", "Ничего не делать"), ("min", "Свернуть"), ("move", "Перенести на другой монитор")];
+
 
 /// Text on the clipboard, if any.
 fn clipboard_text() -> Option<String> {
@@ -1376,33 +1477,216 @@ const DPI_ACTS: [(&str, &str, &str); 4] = [
     ("dpi:shift", "Сдвиг DPI", "Медленнее, пока держишь — для точного прицела"),
 ];
 
+const LIGHT_ACTS: [(&str, &str, &str); 4] = [
+    ("light:next", "Следующий эффект", "По кругу, как в списке эффектов"),
+    ("light:prev", "Предыдущий эффект", "По кругу, в обратную сторону"),
+    ("light:up", "Подсветка ярче", "На одну ступень"),
+    ("light:down", "Подсветка тусклее", "На одну ступень"),
+];
+
 /// What a bind does, in words.
 fn bind_label(r: &Remap) -> String {
     match r.act.as_str() {
         "" => PRESETS
             .iter()
             .find(|p| p.1 == r.to && p.2 == r.mods)
-            .map_or_else(|| mediakeys::key_name(r.to, r.mods), |p| p.0.to_string()),
-        "off" => "Отключена".into(),
-        "profile:next" => "Следующий профиль".into(),
+            .map_or_else(|| mediakeys::key_name(r.to, r.mods), |p| tr(p.0).to_string()),
+        "off" => tr("Отключена").into(),
+        "profile:next" => tr("Следующий профиль").into(),
         a => {
             if let Some(vk) = a.strip_prefix("tap:") {
                 let vk: u32 = vk.parse().unwrap_or(0);
-                MEDIA.iter().find(|m| m.1 == vk).map_or_else(|| mediakeys::key_name(vk, 0), |m| m.0.to_string())
+                MEDIA.iter().find(|m| m.1 == vk).map_or_else(|| mediakeys::key_name(vk, 0), |m| tr(m.0).to_string())
             } else if let Some(n) = a.strip_prefix("profile:") {
-                format!("Профиль «{n}»")
+                tf!("Профиль «{}»", n)
             } else if let Some(p) = a.strip_prefix("run:") {
-                format!("Запуск {}", file_stem(p))
+                tf!("Запуск {}", file_stem(p))
             } else if let Some(u) = a.strip_prefix("url:") {
                 clip(u.trim_start_matches("https://").trim_start_matches("http://"), 28)
             } else if let Some(t) = a.strip_prefix("text:") {
-                format!("«{}»", clip(t, 24))
+                crate::i18n::quoted(&clip(t, 24))
             } else if let Some(m) = a.strip_prefix("macro:") {
                 m.to_string()
+            } else if let Some(id) = a.strip_prefix(mediakeys::PIN_PRE) {
+                Pin::from_id(id).map_or_else(|| "—".into(), |p| p.label(&UiState::default()))
             } else {
-                DPI_ACTS.iter().find(|d| d.0 == a).map_or("—", |d| d.1).to_string()
+                DPI_ACTS.iter().chain(LIGHT_ACTS.iter()).find(|d| d.0 == a).map_or("—", |d| tr(d.1)).to_string()
             }
         }
+    }
+}
+
+/// What a bind shows next to its words: the program it starts, the switch
+/// it flips.
+enum BindIcon {
+    App(String),
+    Pin(Pin),
+}
+
+/// `bind_label` cut around its icon: words before it, the icon, words after
+/// ("Запуск ", Telegram's icon, "Telegram").
+fn bind_parts(r: &Remap) -> (String, Option<BindIcon>, String) {
+    if let Some(p) = r.act.strip_prefix("run:") {
+        let whole = tf!("Запуск {}", "\u{1}");
+        let (a, b) = whole.split_once('\u{1}').unwrap_or((&whole, ""));
+        return (a.trim_end().into(), Some(BindIcon::App(p.into())), format!("{}{}", file_stem(p), b));
+    }
+    if let Some(q) = r.act.strip_prefix(mediakeys::PIN_PRE).and_then(Pin::from_id) {
+        return (String::new(), Some(BindIcon::Pin(q)), q.label(&UiState::default()));
+    }
+    (bind_label(r), None, String::new())
+}
+
+const MINI: f32 = 18.0;
+const MINI_GAP: f32 = 6.0;
+
+/// The 18 px icon centred at (cx, cy).
+fn mini_icon(cv: &Canvas, icon: &BindIcon, cx: f32, cy: f32, state: &UiState) {
+    match icon {
+        BindIcon::App(path) => {
+            thread_local! {
+                /// Files without an icon: not asked again every frame.
+                static NO_ICON: std::cell::RefCell<std::collections::HashSet<u32>> = Default::default();
+            }
+            let hash = path.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+            let bmp = if NO_ICON.with(|s| s.borrow().contains(&hash)) {
+                None
+            } else {
+                let b = cv.g.bitmap((hash, 48, 212), || {
+                    // A shortcut has the icon of what it starts.
+                    let target = path.to_ascii_lowercase().ends_with(".lnk").then(|| crate::actions::shortcut_target(path)).flatten();
+                    crate::apps::icon_pbgra(target.as_deref().unwrap_or(path), 48)
+                });
+                if b.is_none() {
+                    NO_ICON.with(|s| s.borrow_mut().insert(hash));
+                }
+                b
+            };
+            let r = R::new(cx - MINI * 0.5, cy - MINI * 0.5, MINI, MINI);
+            match bmp {
+                Some(b) => cv.image(&b, r, 1.0),
+                None => scaled(cv, cx, cy, |r| {
+                    widgets::icon_well(cv, r.x, r.cy(), tint::ACTIONS);
+                    widgets::glyph_run(cv, r);
+                }),
+            }
+        }
+        BindIcon::Pin(q) => scaled(cv, cx, cy, |r| q.draw_icon(cv, r, state)),
+    }
+}
+
+/// A 28 px row icon drawn at 18 px, centred at (cx, cy).
+fn scaled(cv: &Canvas, cx: f32, cy: f32, draw: impl FnOnce(R)) {
+    cv.push_transform(gfx::scale_around(MINI / 28.0, cx, cy, 0.0, 0.0));
+    draw(R::new(cx - 14.0, cy - 14.0, 28.0, 28.0));
+    cv.pop_transform();
+}
+
+/// Width of `lead` + the bind's words and icon at `size`.
+fn bind_text_w(cv: &Canvas, lead: &str, r: &Remap, size: f32) -> f32 {
+    let (a, icon, b) = bind_parts(r);
+    let a = format!("{lead}{a}").trim_end().to_string();
+    let m = |s: &str| if s.is_empty() { 0.0 } else { cv.measure(s, size, Weight::Regular) };
+    let iw = if icon.is_some() { MINI + MINI_GAP + if a.is_empty() { 0.0 } else { MINI_GAP } } else { 0.0 };
+    m(&a) + iw + m(&b)
+}
+
+/// `lead` + the bind's words with its icon, from `x`, no wider than `maxw`.
+#[allow(clippy::too_many_arguments)]
+fn bind_text(cv: &Canvas, lead: &str, r: &Remap, x: f32, y: f32, h: f32, maxw: f32, size: f32, c: gfx::Color, state: &UiState) {
+    let (a, icon, b) = bind_parts(r);
+    let a = format!("{lead}{a}");
+    // The icon keeps its own gap: no spaces before it.
+    let a = if icon.is_some() { a.trim_end().to_string() } else { a };
+    let mut x0 = x;
+    if !a.is_empty() {
+        let w = cv.measure(&a, size, Weight::Regular).min(maxw);
+        cv.text(&a, R::new(x0, y, w + 2.0, h), size, Weight::Regular, c, Align::Left);
+        x0 += w + if icon.is_some() { MINI_GAP } else { 0.0 };
+    }
+    if let Some(i) = &icon {
+        mini_icon(cv, i, x0 + MINI * 0.5, y + h * 0.5, state);
+        x0 += MINI + MINI_GAP;
+    }
+    if !b.is_empty() {
+        cv.text(&b, R::new(x0, y, (x + maxw - x0).max(10.0), h), size, Weight::Regular, c, Align::Left);
+    }
+}
+
+/// The setting a bind has of its own, as a line under it at `x`, `cy`:
+/// what a program's key does while its window is in front, whether a
+/// switch's key shows in the notch. False: the bind has none.
+#[allow(clippy::too_many_arguments)]
+fn bind_extra(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, rm: &Remap, x: f32, cy: f32, vp: R, live: bool) -> bool {
+    const SZ: f32 = 12.0;
+    let line = R::new(x, cy - 9.0, 400.0, 18.0);
+    if rm.act.starts_with("run:") {
+        let h = Hit::Dev(DevHit::BindFocused(rm.from));
+        let lead = tr("Если окно уже впереди:");
+        let lw = cv.measure(lead, SZ, Weight::Regular);
+        cv.text(lead, R::new(x, line.y, lw + 2.0, line.h), SZ, Weight::Regular, theme::TEXT3, Align::Left);
+        let now = FOCUSED.iter().find(|f| f.0 == rm.focused).map_or(FOCUSED[0].1, |f| f.1);
+        let now = tr(now);
+        let vx = x + lw + 5.0;
+        let vw = cv.measure(now, SZ, Weight::Regular);
+        let hv = ix.hover_v(h);
+        cv.text(now, R::new(vx, line.y, vw + 2.0, line.h), SZ, Weight::Regular, gfx::mix(theme::ACCENT, theme::WHITE, 0.25 * hv), Align::Left);
+        // A click opens the list of choices.
+        let (ax, c) = (vx + vw + 7.0, gfx::with_a(theme::ACCENT, 0.8));
+        cv.polyline(&[(ax - 3.5, cy - 1.5), (ax, cy + 2.0), (ax + 3.5, cy - 1.5)], c, 1.5);
+        if live {
+            ix.hit(R::new(vx - 6.0, cy - 13.0, vw + 24.0, 26.0).intersect(&vp), h);
+        }
+        return true;
+    }
+    if rm.act.starts_with(mediakeys::PIN_PRE) {
+        let h = Hit::Dev(DevHit::BindIsland);
+        let lead = tr("Показывать в челке");
+        let lw = cv.measure(lead, SZ, Weight::Regular);
+        cv.text(lead, R::new(x, line.y, lw + 2.0, line.h), SZ, Weight::Regular, theme::TEXT3, Align::Left);
+        // A small switch right after the words.
+        const S: f32 = 0.62;
+        let sx = x + lw + 8.0;
+        cv.push_transform(gfx::scale_around(S, sx, cy, 0.0, 0.0));
+        draw_switch(cv, sx, cy, d.binds_sw.v, ix.press_v(h).max(0.0), false);
+        cv.pop_transform();
+        if live {
+            ix.hit(R::new(x - 4.0, cy - 13.0, lw + 12.0 + SWITCH_W * S + 6.0, 26.0).intersect(&vp), h);
+        }
+        return true;
+    }
+    false
+}
+
+/// The small "copy into other profiles" button centred at (cx, cy): two
+/// sheets, one over the other.
+#[allow(clippy::too_many_arguments)]
+fn copy_btn(cv: &Canvas, ix: &mut Interact<Hit>, cx: f32, cy: f32, from: u32, vp: R, live: bool) {
+    let h = Hit::Dev(DevHit::BindCopy(from));
+    let (hv, pv) = (ix.hover_v(h), ix.press_v(h).max(0.0));
+    cv.fill_circle(cx, cy, 13.0, rgba(1.0, 1.0, 1.0, 0.06 * hv + 0.06 * pv));
+    let c = gfx::mix(theme::TEXT3, theme::TEXT, hv);
+    cv.stroke_rrect(R::new(cx - 5.5, cy - 5.5, 8.5, 9.5), 2.0, c, 1.4);
+    cv.fill_rrect(R::new(cx - 2.6, cy - 3.0, 9.6, 10.6), 2.6, theme::CELL);
+    cv.stroke_rrect(R::new(cx - 2.0, cy - 2.4, 8.5, 9.5), 2.0, c, 1.4);
+    if live {
+        ix.hit(R::new(cx - 16.0, cy - 16.0, 32.0, 32.0).intersect(&vp), h);
+    }
+}
+
+/// A bind in a list: "Page Down → [icon] Запуск Telegram", and its own
+/// setting under it. The row's hit is the caller's.
+#[allow(clippy::too_many_arguments)]
+fn bind_list_text(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, r: R, name: &str, rm: &Remap, right_w: f32, state: &UiState, vp: R, live: bool) {
+    let tx = r.x + TEXT_X;
+    let tw = (r.right() - right_w - tx).max(20.0);
+    let lead = format!("{name}  →  ");
+    let two = rm.act.starts_with("run:") || rm.act.starts_with(mediakeys::PIN_PRE);
+    let ty = if two { r.y + 6.0 } else { r.y };
+    let th = if two { 22.0 } else { r.h };
+    bind_text(cv, &lead, rm, tx, ty, th, tw, 15.0, theme::TEXT, state);
+    if two {
+        bind_extra(cv, ix, d, rm, tx, r.y + 36.0, vp, live);
     }
 }
 
@@ -1412,7 +1696,7 @@ fn bind_of<'a>(p: &'a Profile, vk: u32) -> Option<&'a Remap> {
 
 /// The value shown for a key / button: what it does now.
 fn bind_value(p: &Profile, vk: u32) -> String {
-    bind_of(p, vk).map_or_else(|| "Как обычно".to_string(), bind_label)
+    bind_of(p, vk).map_or_else(|| tr("Как обычно").to_string(), bind_label)
 }
 
 // --------------------------------------------------------------- picker --
@@ -1433,6 +1717,8 @@ enum OptIcon {
     Glyph(fn(&Canvas, R), gfx::Color),
     /// Index into the settings' app rows (their icon).
     App(Option<usize>),
+    /// A switch's own icon, as in the tray.
+    Pin(Pin),
 }
 
 /// `combo`: a combination is being read for this key now.
@@ -1449,17 +1735,17 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
         group: "",
     };
     match pick {
-        Pick::Icon => PROFILES.iter().map(|l| plain(l.0, l.1, None, OptIcon::Profile(l.0.into()), p.icon == l.0)).collect(),
+        Pick::Icon => PROFILES.iter().map(|l| plain(l.0, tr(l.1), None, OptIcon::Profile(l.0.into()), p.icon == l.0)).collect(),
         Pick::Indicate => {
             let kb = state.devices.iter().any(|d| d.light);
-            let need = (!kb).then(|| "Нужна AULA F75".to_string());
+            let need = (!kb).then(|| tr("Нужна AULA F75").to_string());
             let g = |group: &'static str, id: &str, label: &str, sub: Option<String>, icon: OptIcon, on: bool| Opt { id: id.into(), label: label.into(), sub, icon, on, group };
             let k = cfg.indicate.as_str();
             vec![
-                g("НА ЭКРАНЕ", "screen", "Челка сверху", Some("Выезжает с профилем и прячется".into()), OptIcon::Glyph(widgets::glyph_island, tint::ISLAND), cfg.indicate_screen),
-                g("НА КЛАВИАТУРЕ", "blink", "Дыхание", need.clone().or(Some("Столько вдохов, какой номер профиля".into())), OptIcon::Glyph(widgets::glyph_blink, tint::BLINK), k == "blink"),
-                g("НА КЛАВИАТУРЕ", "wave", "Волна", need.or(Some("Столько волн, какой номер профиля".into())), OptIcon::Glyph(widgets::glyph_wave, tint::WAVE), k == "wave"),
-                g("НА КЛАВИАТУРЕ", "none", "Без подсветки", None, OptIcon::Glyph(widgets::glyph_blink, gfx::with_a(tint::DEVICES, 0.7)), k != "blink" && k != "wave"),
+                g("НА ЭКРАНЕ", "screen", tr("Челка сверху"), Some(tr("Выезжает с профилем и прячется").into()), OptIcon::Glyph(widgets::glyph_island, tint::ISLAND), cfg.indicate_screen),
+                g("НА КЛАВИАТУРЕ", "blink", tr("Дыхание"), need.clone().or(Some(tr("Столько вдохов, какой номер профиля").into())), OptIcon::Glyph(widgets::glyph_blink, tint::BLINK), k == "blink"),
+                g("НА КЛАВИАТУРЕ", "wave", tr("Волна"), need.or(Some(tr("Столько волн, какой номер профиля").into())), OptIcon::Glyph(widgets::glyph_wave, tint::WAVE), k == "wave"),
+                g("НА КЛАВИАТУРЕ", "none", tr("Без подсветки"), None, OptIcon::Glyph(widgets::glyph_blink, gfx::with_a(tint::DEVICES, 0.7)), k != "blink" && k != "wave"),
             ]
         }
         Pick::Turn => Turn::ALL
@@ -1473,8 +1759,19 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                     Turn::Tabs => "Следующая / предыдущая",
                     Turn::Undo => "Ctrl+Z / Ctrl+Y",
                     Turn::Light => "Подсветка клавиатуры",
+                    Turn::LightMode => "Следующий / предыдущий",
                 };
-                plain(t.1, t.2, Some(sub), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), Turn::from_id(&p.knob_turn) == t.0)
+                plain(t.1, tr(t.2), Some(tr(sub)), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), Turn::from_id(&p.knob_turn) == t.0)
+            })
+            .collect(),
+        Pick::Ticks => (1..=mediakeys::MAX_TICKS)
+            .map(|n| {
+                let sub = match n {
+                    1 => Some("Каждый щелчок"),
+                    2 => Some("По умолчанию"),
+                    _ => None,
+                };
+                plain(&n.to_string(), ticks_label(n), sub.map(tr), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), p.knob_ticks.clamp(1, mediakeys::MAX_TICKS) == n)
             })
             .collect(),
         Pick::Press => {
@@ -1488,7 +1785,7 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                         Press::Profile => Some("Следующий профиль"),
                         _ => None,
                     };
-                    plain(t.1, t.2, sub, OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), cur == t.0 && !bound)
+                    plain(t.1, tr(t.2), sub.map(tr), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), cur == t.0 && !bound)
                 })
                 .collect()
         }
@@ -1500,42 +1797,55 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                 v.push(Opt { id, label: label.into(), sub, icon, on, group });
             };
             let default = if crate::headset::is_gesture(vk) { "Убрать жест" } else { "Как обычно" };
-            push("", "default".into(), default, None, OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(tint::DEVICES, 0.8)), cur.is_none());
+            push("", "default".into(), tr(default), None, OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(tint::DEVICES, 0.8)), cur.is_none());
             let combo_on = is(&|r| r.act.is_empty() && !PRESETS.iter().any(|p| p.1 == r.to && p.2 == r.mods));
             let combo_sub = match (combo, cur) {
-                (true, _) => Some("Нажми сочетание · Esc — отмена".to_string()),
+                (true, _) => Some(tr("Нажми сочетание · Esc — отмена").to_string()),
                 (false, Some(r)) if combo_on => Some(mediakeys::key_name(r.to, r.mods)),
-                _ => Some("Любая клавиша или с Ctrl, Shift, Alt, Win".to_string()),
+                _ => Some(tr("Любая клавиша или с Ctrl, Shift, Alt, Win").to_string()),
             };
-            push("СВОЁ", "combo".into(), "Сочетание клавиш…", combo_sub, OptIcon::Glyph(widgets::glyph_keyboard, tint::KEYS), combo_on);
+            push("СВОЁ", "combo".into(), tr("Сочетание клавиш…"), combo_sub, OptIcon::Glyph(widgets::glyph_keyboard, tint::KEYS), combo_on);
             for (label, to, mods) in PRESETS {
                 let on = is(&|r| r.act.is_empty() && r.to == to && r.mods == mods);
-                push("ЧАСТОЕ", format!("keys:{to}:{mods}"), label, Some(mediakeys::key_name(to, mods)), OptIcon::Glyph(widgets::glyph_remap, tint::KEYS), on);
+                push("ЧАСТОЕ", format!("keys:{to}:{mods}"), tr(label), Some(mediakeys::key_name(to, mods)), OptIcon::Glyph(widgets::glyph_remap, tint::KEYS), on);
             }
             for (label, k) in MEDIA {
                 let id = format!("tap:{k}");
                 let on = is(&|r| r.act == id);
-                push("МУЗЫКА И ЗВУК", id, label, None, OptIcon::Glyph(widgets::glyph_speaker, tint::SOUND), on);
+                push("МУЗЫКА И ЗВУК", id, tr(label), None, OptIcon::Glyph(widgets::glyph_speaker, tint::SOUND), on);
             }
             push(
                 "ПРОФИЛИ",
                 "profile:next".into(),
-                "Следующий профиль",
-                Some("Во всех профилях".into()),
+                tr("Следующий профиль"),
+                Some(tr("Во всех профилях").into()),
                 OptIcon::Glyph(widgets::glyph_blink, tint::BLINK),
                 is(&|r| r.act == "profile:next"),
             );
             for q in &cfg.profiles {
                 let id = format!("profile:{}", q.name);
                 let on = is(&|r| r.act == id);
-                push("ПРОФИЛИ", id, &format!("Профиль «{}»", q.name), Some("Во всех профилях".into()), OptIcon::Profile(q.icon.clone()), on);
+                push("ПРОФИЛИ", id, &tf!("Профиль «{}»", q.name), Some(tr("Во всех профилях").into()), OptIcon::Profile(q.icon.clone()), on);
             }
             if state.devices.iter().any(|d| d.dpi.is_some()) {
                 // A gesture is over at once: nothing to hold.
                 for (id, label, sub) in DPI_ACTS.iter().copied().filter(|a| !(crate::headset::is_gesture(vk) && a.0 == "dpi:shift")) {
                     let on = is(&|r| r.act == id);
-                    push("МЫШЬ", id.into(), label, Some(sub.into()), OptIcon::Glyph(widgets::glyph_dpi, tint::DPI), on);
+                    push("МЫШЬ", id.into(), tr(label), Some(tr(sub).into()), OptIcon::Glyph(widgets::glyph_dpi, tint::DPI), on);
                 }
+            }
+            if state.devices.iter().any(|d| d.light) {
+                for (id, label, sub) in LIGHT_ACTS {
+                    let on = is(&|r| r.act == id);
+                    push("ПОДСВЕТКА", id.into(), tr(label), Some(tr(sub).into()), OptIcon::Glyph(widgets::glyph_light, tint::LIGHT), on);
+                }
+            }
+            // The app's own switches: a press flips one.
+            for q in pins::bindable(state) {
+                let id = format!("{}{}", mediakeys::PIN_PRE, q.id());
+                let on = is(&|r| r.act == id);
+                let sub = (!q.available(state)).then(|| q.why_not().to_string()).filter(|s| !s.is_empty());
+                push("ПЕРЕКЛЮЧАТЕЛИ", id, &q.label(state), sub, OptIcon::Pin(q), on);
             }
             // Programs, sites, text, macros.
             let typing = d.and_then(|d| match d.capture {
@@ -1547,28 +1857,28 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
             push(
                 "ДЕЙСТВИЯ",
                 "run".into(),
-                "Запустить программу…",
-                Some(run.as_deref().map_or_else(|| "Программа, файл или папка".to_string(), file_stem)),
+                tr("Запустить программу…"),
+                Some(run.as_deref().map_or_else(|| tr("Программа, файл или папка").to_string(), file_stem)),
                 OptIcon::Glyph(widgets::glyph_run, tint::ACTIONS),
                 run.is_some(),
             );
             for (url, id, label, hint) in [(true, "url", "Открыть сайт…", "Адрес сайта"), (false, "text", "Напечатать текст…", "Слова, почта, подпись")] {
                 let now = act_of(if url { "url:" } else { "text:" });
                 let sub = match typing {
-                    Some((u, t)) if u == url => format!("{}▏ · Enter — готово", clip(t, 40)),
-                    _ => now.as_deref().map_or_else(|| hint.to_string(), |t| clip(t, 40)),
+                    Some((u, t)) if u == url => tf!("{}▏ · Enter — готово", clip(t, 40)),
+                    _ => now.as_deref().map_or_else(|| tr(hint).to_string(), |t| clip(t, 40)),
                 };
                 let glyph = if url { widgets::glyph_link as fn(&Canvas, R) } else { widgets::glyph_text };
-                push("ДЕЙСТВИЯ", id.into(), label, Some(sub), OptIcon::Glyph(glyph, tint::ACTIONS), now.is_some());
+                push("ДЕЙСТВИЯ", id.into(), tr(label), Some(sub), OptIcon::Glyph(glyph, tint::ACTIONS), now.is_some());
             }
             let recording = d.is_some_and(|d| d.capture == Capture::Macro(vk));
             let (rec_label, rec_sub) = match d.filter(|_| recording) {
-                Some(d) if d.rec.is_empty() => ("Идёт запись — нажми, чтобы сохранить", "Нажимай клавиши · Esc — отмена".to_string()),
+                Some(d) if d.rec.is_empty() => (tr("Идёт запись — нажми, чтобы сохранить"), tr("Нажимай клавиши · Esc — отмена").to_string()),
                 Some(d) => (
-                    "Идёт запись — нажми, чтобы сохранить",
-                    crate::actions::macro_summary(&crate::config::Macro { steps: d.rec.clone(), ..Default::default() }) + " · Esc — отмена",
+                    tr("Идёт запись — нажми, чтобы сохранить"),
+                    tf!("{} · Esc — отмена", crate::actions::macro_summary(&crate::config::Macro { steps: d.rec.clone(), ..Default::default() })),
                 ),
-                None => ("Записать макрос…", "Нажатия клавиш с паузами".to_string()),
+                None => (tr("Записать макрос…"), tr("Нажатия клавиш с паузами").to_string()),
             };
             push("МАКРОСЫ", "macro:rec".into(), rec_label, Some(rec_sub), OptIcon::Glyph(widgets::glyph_macro, tint::MACRO), false);
             let bound = act_of("macro:");
@@ -1579,9 +1889,61 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
             }
             if let Some(m) = bound.as_deref().and_then(|b| cfg.macros.iter().find(|m| m.name == b)) {
                 let now = REPEATS.iter().find(|r| r.0 == m.repeat).map_or(REPEATS[0].1, |r| r.1);
-                push("МАКРОСЫ", "repeat".into(), "Повтор", Some(now.into()), OptIcon::Glyph(widgets::glyph_launch, tint::MACRO), false);
+                push("МАКРОСЫ", "repeat".into(), tr("Повтор"), Some(tr(now).into()), OptIcon::Glyph(widgets::glyph_launch, tint::MACRO), false);
             }
-            push("", "off".into(), "Отключить", Some("Нажатие ничего не делает".into()), OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(theme::RED, 0.85)), is(&|r| r.act == "off"));
+            push("", "off".into(), tr("Отключить"), Some(tr("Нажатие ничего не делает").into()), OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(theme::RED, 0.85)), is(&|r| r.act == "off"));
+            v
+        }
+        Pick::Focused(vk) => {
+            let now = bind_of(p, vk).map_or("", |r| r.focused.as_str());
+            let glyphs: [fn(&Canvas, R); 3] = [widgets::glyph_ignore, widgets::glyph_window, |cv, r| widgets::glyph_monitor_n(cv, r, 2)];
+            FOCUSED
+                .iter()
+                .zip(glyphs)
+                // Moving needs a second monitor.
+                .filter(|(f, _)| f.0 != "move" || state.monitors.len() > 1 || now == "move")
+                .map(|(f, g)| {
+                    let sub = match f.0 {
+                        "min" => Some(tr("Ещё нажатие — вернётся")),
+                        "move" if state.monitors.len() < 2 => Some(tr("Нужен второй монитор")),
+                        _ => None,
+                    };
+                    plain(f.0, tr(f.1), sub, OptIcon::Glyph(g, tint::ACTIONS), now == f.0)
+                })
+                .collect()
+        }
+        Pick::Copy(vk) => {
+            let mine = bind_of(p, vk);
+            cfg.profiles
+                .iter()
+                .enumerate()
+                .filter(|(_, q)| !std::ptr::eq(*q, p))
+                .map(|(j, q)| {
+                    let on = mine.is_some() && bind_of(q, vk) == mine;
+                    let sub = (!on).then(|| tf!("Сейчас: {}", bind_value(q, vk)));
+                    plain(&j.to_string(), &q.name, sub.as_deref(), OptIcon::Profile(q.icon.clone()), on)
+                })
+                .collect()
+        }
+        Pick::Run(vk) => {
+            // Any file through Explorer, then the apps the settings know.
+            let cur = bind_of(p, vk).and_then(|r| r.act.strip_prefix("run:"));
+            let known = |c: &str| rows.iter().any(|r| r.app.path.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(c)));
+            let other = cur.filter(|c| !known(c));
+            let mut v = vec![Opt {
+                id: "file".into(),
+                label: tr("Выбрать файл…").into(),
+                sub: Some(other.map_or_else(|| tr("Программа, файл или папка").to_string(), file_stem)),
+                icon: OptIcon::Glyph(widgets::glyph_run, tint::ACTIONS),
+                on: other.is_some(),
+                group: "",
+            }];
+            for (i, r) in rows.iter().enumerate() {
+                let Some(path) = r.app.path.as_deref() else { continue };
+                let on = cur.is_some_and(|c| c.eq_ignore_ascii_case(path));
+                let sub = r.running.then(|| tr("Открыто##app").to_string());
+                v.push(Opt { id: format!("app:{i}"), label: r.app.name.clone(), sub, icon: OptIcon::App(Some(i)), on, group: "ПРИЛОЖЕНИЯ" });
+            }
             v
         }
         Pick::Apps => {
@@ -1590,7 +1952,7 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
             let owner = |exe: &str| cfg.profiles.iter().enumerate().find(|(_, q)| q.apps.iter().any(|a| a == exe));
             let mut push = |exe: &str, name: String, row: Option<usize>| {
                 let sub = match owner(exe) {
-                    Some((j, q)) if j != state.profile_now => Some(format!("Сейчас в профиле «{}»", q.name)),
+                    Some((j, q)) if j != state.profile_now => Some(tf!("Сейчас в профиле «{}»", q.name)),
                     _ => Some(exe.to_string()),
                 };
                 v.push(Opt { id: exe.into(), label: name, sub, icon: OptIcon::App(row), on: p.apps.iter().any(|a| a == exe), group: "" });
@@ -1643,7 +2005,7 @@ fn switch_row(cv: &Canvas, ix: &mut Interact<Hit>, grp: R, r: R, rm: &Remap, vp:
     hover(cv, ix, grp, r, h);
     let value = bind_label(rm);
     let vw = cv.measure(&value, 14.0, Weight::Regular).min(220.0);
-    texts(cv, r, &mediakeys::key_name(rm.from, 0), Some("Во всех профилях"), vw + 70.0, theme::TEXT3);
+    texts(cv, r, &mediakeys::key_name(rm.from, 0), Some(tr("Во всех профилях")), vw + 70.0, theme::TEXT3);
     cv.text(&value, R::new(r.right() - 56.0 - vw, r.y, vw, r.h), 14.0, Weight::Regular, theme::TEXT2, Align::Right);
     if live {
         ix.hit(r.intersect(&vp), h);
@@ -1664,14 +2026,14 @@ fn switch_row(cv: &Canvas, ix: &mut Interact<Hit>, grp: R, r: R, rm: &Remap, vp:
 /// the prompt, or the warning about a key taken. True: a warning.
 fn capture_words(d: &DevUi, capturing: bool, idle: (&str, &str)) -> (String, String, bool) {
     match (capturing, &d.clash) {
-        (true, Some((code, what))) => (format!("Занято: {}", mediakeys::key_name(*code, 0)), format!("{what} · ещё раз — заменить, Esc — отмена"), true),
+        (true, Some((code, what))) => (tf!("Занято: {}", mediakeys::key_name(*code, 0)), tf!("{} · ещё раз — заменить, Esc — отмена", what), true),
         (true, None) => {
             // A headset gesture being made: its presses so far.
             let live = crate::headset::live();
-            let sub = if live.is_empty() { "Клавиша, мышь, крутилка, наушники · Esc — отмена".into() } else { format!("{} …", crate::headset::name_of(&live)) };
-            ("Нажми любую кнопку или сочетание".into(), sub, false)
+            let sub = if live.is_empty() { tr("Клавиша, мышь, крутилка, наушники · Esc — отмена").into() } else { format!("{} …", crate::headset::name_of(&live)) };
+            (tr("Нажми любую кнопку или сочетание").into(), sub, false)
         }
-        _ => (idle.0.into(), idle.1.into(), false),
+        _ => (tr(idle.0).into(), tr(idle.1).into(), false),
     }
 }
 
@@ -1680,15 +2042,14 @@ fn capture_words(d: &DevUi, capturing: bool, idle: (&str, &str)) -> (String, Str
 fn clash_of(cfg: &DevicesCfg, code: u32, act: &str) -> Option<String> {
     for p in &cfg.profiles {
         if let Some(r) = bind_of(p, code).filter(|r| r.act != act) {
-            let whose = if r.act.starts_with("profile:") { String::new() } else { format!(" в «{}»", p.name) };
-            return Some(format!("Уже: {}{whose}", bind_label(r)));
+            return Some(if r.act.starts_with("profile:") { tf!("Уже: {}", bind_label(r)) } else { tf!("Уже: {} в «{}»", bind_label(r), p.name) });
         }
     }
     if code == mediakeys::KNOB_PRESS {
         let p = cfg.profiles.iter().find(|p| !matches!(Press::from_id(&p.knob_press), Press::Mute) && !(act == "profile:next" && Press::from_id(&p.knob_press) == Press::Profile))?;
-        return Some(format!("Уже: {} в «{}»", Press::from_id(&p.knob_press).label(), p.name));
+        return Some(tf!("Уже: {} в «{}»", tr(Press::from_id(&p.knob_press).label()), p.name));
     }
-    usual_use(code).map(|w| w.to_string())
+    usual_use(code).map(|w| tr(w).to_string())
 }
 
 /// What Windows and programs do with a key or a combination.
@@ -1757,10 +2118,10 @@ pub fn main_row(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, grp: R, r:
     let names: Vec<&str> = state.devices.iter().filter(|d| d.online).map(|d| short_name(&d.name)).collect();
     let prof = state.dev_cfg.profiles.get(state.profile_now).map(|p| p.name.as_str()).unwrap_or("");
     let sub = match names.len() {
-        0 => format!("Профиль «{prof}»"),
-        _ => format!("{} · «{prof}»", names.join(", ")),
+        0 => tf!("Профиль «{}»", prof),
+        _ => format!("{} · {}", names.join(", "), crate::i18n::quoted(prof)),
     };
-    texts(cv, r, "Девайсы и профили", Some(&sub), 40.0, theme::TEXT3);
+    texts(cv, r, tr("Девайсы и профили"), Some(&sub), 40.0, theme::TEXT3);
     draw_chevron(cv, r.right() - 24.0, r.cy(), theme::TEXT3);
     if live {
         ix.hit(r.intersect(&vp), Hit::Dev(DevHit::Open));
@@ -1772,12 +2133,12 @@ fn short_name(n: &str) -> &str {
 }
 
 fn kind_word(k: Kind) -> &'static str {
-    match k {
+    tr(match k {
         Kind::Keyboard => "Клавиатура",
         Kind::Mouse => "Мышь",
         Kind::Headset => "Наушники",
         Kind::Other => "Устройство",
-    }
+    })
 }
 
 /// Five dots for a 0..4 level (brightness, speed); returns their hit rects.
@@ -1867,7 +2228,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
     // ---- sidebar: what's plugged in
     let sx = card.x + PAD;
     let mut y = vp.y + 4.0;
-    cv.text("Девайсы", R::new(sx, y, SIDE_W, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
+    cv.text(tr("Девайсы"), R::new(sx, y, SIDE_W, 42.0), 30.0, Weight::Bold, theme::TEXT, Align::Left);
     y += 52.0;
     let item = |i: usize| -> R {
         let extra = if list[i].id == NAV_PROFILES { 18.0 } else { 0.0 };
@@ -1906,11 +2267,11 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         let tx = art.right() + 10.0;
         let tw = r.right() - 10.0 - tx;
         let sub = match (nv.id.as_str(), dev) {
-            (NAV_PROFILES, _) => format!("{} · сейчас «{}»", cfg.profiles.len(), prof.name),
-            (_, None) => "Подойдёт любая".to_string(),
-            (_, Some(d)) if !d.online => "Не в сети".to_string(),
+            (NAV_PROFILES, _) => tf!("{} · сейчас «{}»", cfg.profiles.len(), prof.name),
+            (_, None) => tr("Подойдёт любая").to_string(),
+            (_, Some(d)) if !d.online => tr("Не в сети").to_string(),
             (_, Some(d)) => match d.battery {
-                Some(b) if b.charging => format!("{} · {}% · заряжается", kind_word(d.kind), b.pct),
+                Some(b) if b.charging => tf!("{} · {}% · заряжается##side", kind_word(d.kind), b.pct),
                 Some(b) => format!("{} · {}%", kind_word(d.kind), b.pct),
                 None => kind_word(d.kind).to_string(),
             },
@@ -1930,7 +2291,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         let r = item(i);
         cv.fill_rect(R::new(r.x + 12.0, r.y - 12.0, r.w - 24.0, 0.75), theme::SEP);
         let fy = r.bottom() + 14.0;
-        foot(cv, "Умею AULA F75 и Logitech. Клавиши и кнопки мыши — с любыми.", sx - 12.0 + 12.0, fy, SIDE_W);
+        foot(cv, tr("Умею AULA F75 и Logitech. Клавиши и кнопки мыши — с любыми."), sx - 12.0 + 12.0, fy, SIDE_W);
     }
 
     // Profile to a file and back: small, in the bottom-left corner.
@@ -1939,6 +2300,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         let mut bx = sx;
         for (h, glyph, label) in [(DevHit::Export, widgets::glyph_export as fn(&Canvas, R), "Экспорт"), (DevHit::Import, widgets::glyph_import, "Импорт")] {
             let h = Hit::Dev(h);
+            let label = tr(label);
             let (hv, pv) = (ix.hover_v(h), ix.press_v(h).max(0.0));
             let lw = cv.measure(label, 12.5, Weight::Regular);
             let r = R::new(bx, by, lw + 40.0, 30.0);
@@ -1978,12 +2340,12 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         let title = dev.map_or_else(|| cur.name.clone(), |d| d.name.clone());
         cv.text(&title, R::new(hero.x + 20.0, hero.y + 14.0, hero.w * 0.6, 26.0), 19.0, Weight::Semibold, theme::TEXT, Align::Left);
         let status = match dev {
-            None => "Подойдёт любая".to_string(),
-            Some(d) if !d.online => "Не в сети — спит или выключено".to_string(),
-            Some(d) if d.plain && tabs.is_empty() => "Подключены · настраивать нечего".to_string(),
-            Some(_) if cur.kind == Kind::Headset => "Подключены".to_string(),
-            Some(d) if d.light => format!("Подключена · {}", aula::mode_name(prof.light[0]).to_lowercase()),
-            Some(_) => "Подключена".to_string(),
+            None => tr("Подойдёт любая").to_string(),
+            Some(d) if !d.online => tr("Не в сети — спит или выключено").to_string(),
+            Some(d) if d.plain && tabs.is_empty() => tr("Подключены · настраивать нечего").to_string(),
+            Some(_) if cur.kind == Kind::Headset => tr("Подключены").to_string(),
+            Some(d) if d.light => tf!("Подключена · {}", tr(aula::mode_name(prof.light[0])).to_lowercase()),
+            Some(_) => tr("Подключена").to_string(),
         };
         cv.text(&status, R::new(hero.x + 20.0, hero.y + 40.0, hero.w * 0.6, 18.0), 12.5, Weight::Regular, theme::TEXT3, Align::Left);
         // Charge (out of touch: unknown, three dots), a pin to show it in
@@ -2079,7 +2441,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
                     let now = prof.dpi.get(&dev.unwrap().id).copied().unwrap_or(dpi.now);
                     let r = R::new(mart.right() + 30.0, art.cy() - 40.0, art.right() - mart.right() - 30.0, 50.0);
                     cv.text(&now.to_string(), r, 40.0, Weight::Bold, theme::TEXT, Align::Left);
-                    cv.text("DPI сейчас", R::new(r.x + 2.0, r.bottom(), r.w, 20.0), 13.0, Weight::Regular, theme::TEXT3, Align::Left);
+                    cv.text(tr("DPI сейчас"), R::new(r.x + 2.0, r.bottom(), r.w, 20.0), 13.0, Weight::Regular, theme::TEXT3, Align::Left);
                 }
             }
             _ => devart::any(cv, art.inset(art.w * 0.18, 0.0), devart::Art::of(cur.kind, dev), d.t, (20, 0, 0), true),
@@ -2099,7 +2461,7 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
                 let on = i == tab;
                 let hv = ix.hover_v(h);
                 let c = if on { theme::TEXT } else { gfx::mix(theme::TEXT2, theme::TEXT, hv) };
-                cv.text(t, r, 13.5, if on { Weight::Semibold } else { Weight::Regular }, c, Align::Center);
+                cv.text(tr(t), r, 13.5, if on { Weight::Semibold } else { Weight::Regular }, c, Align::Center);
                 if live {
                     ix.hit(r.intersect(&vp), h);
                 }
@@ -2108,20 +2470,20 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         }
         y = match (cur.kind, tabs.get(tab).copied()) {
             (Kind::Keyboard, Some("Подсветка")) => light_tab(cv, ix, prof, x, y, w, vp, live),
-            (Kind::Keyboard, Some("Клавиши")) => keys_tab(cv, ix, d, prof, x, y, w, vp, live),
+            (Kind::Keyboard, Some("Клавиши")) => keys_tab(cv, ix, d, prof, state, x, y, w, vp, live),
             (Kind::Keyboard, Some("Крутилка")) => knob_tab(cv, ix, prof, x, y, w, vp, live),
-            (Kind::Mouse, Some("Кнопки")) => buttons_tab(cv, ix, prof, x, y, w, vp, live),
+            (Kind::Mouse, Some("Кнопки")) => buttons_tab(cv, ix, d, prof, state, x, y, w, vp, live),
             (Kind::Mouse, Some("Чувствительность")) => sense_tab(cv, ix, prof, dev, state, d.onboard_sw.v, x, y, w, vp, live),
-            (Kind::Headset, Some("Кнопки")) => headset_tab(cv, ix, d, prof, x, y, w, vp, live),
+            (Kind::Headset, Some("Кнопки")) => headset_tab(cv, ix, d, prof, state, x, y, w, vp, live),
             _ => {
                 let r = R::new(x, y, w, ROW);
                 cv.fill_rrect(r, 16.0, theme::CELL);
                 widgets::glyph_headphones(cv, row_well(cv, r, tint::HEADPHONES));
                 let sub = match dev.and_then(|d| d.battery) {
-                    Some(b) => format!("Заряд {}%", b.pct),
-                    None => "aobs видит их и покажет, если они пропадут".to_string(),
+                    Some(b) => tf!("Заряд {}%", b.pct),
+                    None => tr("aobs видит их и покажет, если они пропадут").to_string(),
                 };
-                texts(cv, r, "Настраивать нечего", Some(&sub), 16.0, theme::TEXT3);
+                texts(cv, r, tr("Настраивать нечего"), Some(&sub), 16.0, theme::TEXT3);
                 y + ROW + 10.0
             }
         };
@@ -2228,13 +2590,13 @@ fn light_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f3
     let tw = (w - gap * (cols - 1) as f32) / cols as f32;
     // Effects that play on their own, then those that answer key presses.
     for (title, reacts) in [("ЭФФЕКТ", false), ("ОТ НАЖАТИЙ", true)] {
-        section(cv, title, x, y, w, None);
+        section(cv, tr(title), x, y, w, None);
         y += 26.0;
         let modes: Vec<&(u8, &str)> = aula::MODES.iter().filter(|(m, _)| aula::mode_reacts(*m) == reacts).collect();
         for (i, (m, name)) in modes.iter().enumerate() {
             let r = R::new(x + (tw + gap) * (i % cols) as f32, y + (th + gap) * (i / cols) as f32, tw, th);
             let on = prof.light[0] == *m;
-            chip(cv, ix, r, name, if on { 1.0 } else { 0.0 }, DevHit::Mode(*m), vp, live);
+            chip(cv, ix, r, tr(name), if on { 1.0 } else { 0.0 }, DevHit::Mode(*m), vp, live);
         }
         y += modes.len().div_ceil(cols) as f32 * (th + gap) + 14.0;
     }
@@ -2255,7 +2617,7 @@ fn light_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f3
             cv.push_layer(0.45, None);
         }
         widgets::glyph_light(cv, row_well(cv, r, if i == 0 { tint::LIGHT } else { gfx::with_a(tint::LIGHT, 0.75) }));
-        texts(cv, r, title, None, 130.0, theme::TEXT3);
+        texts(cv, r, tr(title), None, 130.0, theme::TEXT3);
         let rects = dots(cv, ix, r.right() - 16.0, r.cy(), level, make, dim);
         if dim {
             cv.pop_layer();
@@ -2267,15 +2629,15 @@ fn light_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f3
         }
     }
     y += grp.h + 10.0;
-    y += foot(cv, "Цвета задаёт сама клавиатура. Свой эффект — в каждом профиле.", x, y, w);
+    y += foot(cv, tr("Цвета задаёт сама клавиатура. Свой эффект — в каждом профиле."), x, y, w);
     y
 }
 
 #[allow(clippy::too_many_arguments)]
-fn keys_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
+fn keys_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, state: &UiState, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
-    y += foot(cv, "Нажми клавишу на рисунке и выбери, что она делает.", x - 12.0, y, w + 24.0) + 14.0;
-    section(cv, "НАЗНАЧЕНО", x, y, w, None);
+    y += foot(cv, tr("Нажми клавишу на рисунке и выбери, что она делает."), x - 12.0, y, w + 24.0) + 14.0;
+    section(cv, tr("НАЗНАЧЕНО"), x, y, w, None);
     y += 26.0;
     const KROW: f32 = 52.0;
     let keys: Vec<(usize, &Remap)> =
@@ -2289,13 +2651,17 @@ fn keys_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x: f
             row_sep(cv, r);
         }
         let h = Hit::Dev(DevHit::Bind(rm.from));
-        hover(cv, ix, grp, R::new(r.x, r.y, r.w - 52.0, r.h), h);
+        // Profile switches are in every profile already: nothing to copy.
+        let copy = !rm.act.starts_with("profile:");
+        let room = if copy { 88.0 } else { 52.0 };
+        hover(cv, ix, grp, R::new(r.x, r.y, r.w - room, r.h), h);
         widgets::glyph_remap(cv, row_well(cv, r, tint::KEYS));
-        let text = format!("{}  →  {}", mediakeys::key_name(rm.from, 0), bind_label(rm));
-        let sub = rm.act.starts_with("profile:").then_some("Во всех профилях");
-        texts(cv, R::new(r.x, r.y - if sub.is_some() { 4.0 } else { 0.0 }, r.w, r.h), &text, sub, 52.0, theme::TEXT3);
         if live {
-            ix.hit(R::new(r.x, r.y, r.w - 52.0, r.h).intersect(&vp), h);
+            ix.hit(R::new(r.x, r.y, r.w - room, r.h).intersect(&vp), h);
+        }
+        bind_list_text(cv, ix, d, r, &mediakeys::key_name(rm.from, 0), rm, room, state, vp, live);
+        if copy {
+            copy_btn(cv, ix, r.right() - 64.0, r.cy(), rm.from, vp, live);
         }
         // ⊖ to remove.
         let h = Hit::Dev(DevHit::RemapDel(*i as u8));
@@ -2321,18 +2687,18 @@ fn keys_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x: f
                 cv.fill_circle(r.x + widgets::ICON_X + 14.0, r.cy(), 6.0, theme::ACCENT);
                 cv.fill_circle(r.x + widgets::ICON_X + 14.0, r.cy(), 11.0, gfx::with_a(theme::ACCENT, 0.25));
                 let (t, s) = match d.capture {
-                    Capture::To(from) => (format!("{}  →  …", mediakeys::key_name(from, 0)), "Теперь — клавиша или сочетание"),
-                    _ => ("Нажми клавишу".to_string(), "Ту, что заменить"),
+                    Capture::To(from) => (format!("{}  →  …", mediakeys::key_name(from, 0)), tr("Теперь — клавиша или сочетание")),
+                    _ => (tr("Нажми клавишу").to_string(), tr("Ту, что заменить")),
                 };
                 texts(cv, r, &t, Some(s), 90.0, theme::TEXT3);
-                cv.text("Отмена", R::new(r.right() - 90.0, r.y, 74.0, r.h), 14.0, Weight::Regular, theme::ACCENT, Align::Right);
+                cv.text(tr("Отмена"), R::new(r.right() - 90.0, r.y, 74.0, r.h), 14.0, Weight::Regular, theme::ACCENT, Align::Right);
             }
             _ => {
                 let (cx, cy) = (r.x + widgets::ICON_X + 14.0, r.cy());
                 cv.fill_circle(cx, cy, 11.0, theme::ACCENT);
                 cv.line(cx - 5.0, cy, cx + 5.0, cy, theme::WHITE, 2.0);
                 cv.line(cx, cy - 5.0, cx, cy + 5.0, theme::WHITE, 2.0);
-                cv.text("Клавиша, которой нет на рисунке", R::new(tx, r.y, r.right() - tx - 16.0, r.h), 15.0, Weight::Regular, theme::ACCENT, Align::Left);
+                cv.text(tr("Клавиша, которой нет на рисунке"), R::new(tx, r.y, r.right() - tx - 16.0, r.h), 15.0, Weight::Regular, theme::ACCENT, Align::Left);
             }
         }
         if live {
@@ -2340,15 +2706,15 @@ fn keys_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x: f
         }
     }
     y += grp.h + 10.0;
-    y += foot(cv, "F13–F24, медиаклавиши и любые другие. Работает на любой клавиатуре.", x, y, w);
+    y += foot(cv, tr("F13–F24, медиаклавиши и любые другие. Работает на любой клавиатуре."), x, y, w);
     y
 }
 
 #[allow(clippy::too_many_arguments)]
-fn headset_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
+fn headset_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, state: &UiState, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
-    y += foot(cv, "Жест — только из «громче» и «тише»: других кнопок компьютер не видит.", x - 12.0, y, w + 24.0) + 14.0;
-    section(cv, "ЖЕСТЫ", x, y, w, None);
+    y += foot(cv, tr("Жест — только из «громче» и «тише»: других кнопок компьютер не видит."), x - 12.0, y, w + 24.0) + 14.0;
+    section(cv, tr("ЖЕСТЫ"), x, y, w, None);
     y += 26.0;
     const KROW: f32 = 52.0;
     let gs: Vec<(usize, &Remap)> = prof.remaps.iter().enumerate().filter(|(_, r)| crate::headset::is_gesture(r.from)).collect();
@@ -2361,13 +2727,17 @@ fn headset_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x
             row_sep(cv, r);
         }
         let h = Hit::Dev(DevHit::Bind(rm.from));
-        hover(cv, ix, grp, R::new(r.x, r.y, r.w - 52.0, r.h), h);
+        // Profile switches are in every profile already: nothing to copy.
+        let copy = !rm.act.starts_with("profile:");
+        let room = if copy { 88.0 } else { 52.0 };
+        hover(cv, ix, grp, R::new(r.x, r.y, r.w - room, r.h), h);
         widgets::glyph_headphones(cv, row_well(cv, r, tint::HEADPHONES));
-        let text = format!("{}  →  {}", crate::headset::name(rm.from), bind_label(rm));
-        let sub = rm.act.starts_with("profile:").then_some("Во всех профилях");
-        texts(cv, R::new(r.x, r.y - if sub.is_some() { 4.0 } else { 0.0 }, r.w, r.h), &text, sub, 52.0, theme::TEXT3);
         if live {
-            ix.hit(R::new(r.x, r.y, r.w - 52.0, r.h).intersect(&vp), h);
+            ix.hit(R::new(r.x, r.y, r.w - room, r.h).intersect(&vp), h);
+        }
+        bind_list_text(cv, ix, d, r, &crate::headset::name(rm.from), rm, room, state, vp, live);
+        if copy {
+            copy_btn(cv, ix, r.right() - 64.0, r.cy(), rm.from, vp, live);
         }
         let h = Hit::Dev(DevHit::RemapDel(*i as u8));
         let hv = ix.hover_v(h);
@@ -2390,30 +2760,46 @@ fn headset_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, x
             cv.fill_circle(cx, cy, 6.0, theme::RED);
             cv.fill_circle(cx, cy, 11.0, gfx::with_a(theme::RED, 0.25));
             let now = crate::headset::live();
-            let t = if now.is_empty() { "Жми «громче» и «тише» на наушниках".to_string() } else { format!("{} …", crate::headset::name_of(&now)) };
-            texts(cv, r, &t, Some("Пауза — конец жеста"), 90.0, theme::TEXT3);
-            cv.text("Отмена", R::new(r.right() - 90.0, r.y, 74.0, r.h), 14.0, Weight::Regular, theme::ACCENT, Align::Right);
+            let t = if now.is_empty() { tr("Жми «громче» и «тише» на наушниках").to_string() } else { format!("{} …", crate::headset::name_of(&now)) };
+            texts(cv, r, &t, Some(tr("Пауза — конец жеста")), 90.0, theme::TEXT3);
+            cv.text(tr("Отмена"), R::new(r.right() - 90.0, r.y, 74.0, r.h), 14.0, Weight::Regular, theme::ACCENT, Align::Right);
         } else {
             cv.fill_circle(cx, cy, 11.0, theme::ACCENT);
             cv.fill_circle(cx, cy, 4.5, theme::WHITE);
-            cv.text("Записать жест", R::new(r.x + TEXT_X, r.y, r.right() - r.x - TEXT_X - 16.0, r.h), 15.0, Weight::Regular, theme::ACCENT, Align::Left);
+            cv.text(tr("Записать жест"), R::new(r.x + TEXT_X, r.y, r.right() - r.x - TEXT_X - 16.0, r.h), 15.0, Weight::Regular, theme::ACCENT, Align::Left);
         }
         if live {
             ix.hit(r.intersect(&vp), h);
         }
     }
     y += grp.h + 10.0;
-    y += foot(cv, "Громкость после жеста вернётся как была.", x, y, w);
+    y += foot(cv, tr("Громкость после жеста вернётся как была."), x, y, w);
     y
+}
+
+/// "2 щелчка": the knob steps that switch a track.
+fn ticks_label(n: u8) -> &'static str {
+    tr(match n {
+        1 => "1 щелчок",
+        2 => "2 щелчка",
+        3 => "3 щелчка",
+        4 => "4 щелчка",
+        _ => "5 щелчков",
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 fn knob_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
-    let grp = R::new(x, y, w, ROW * 2.0);
+    let press = bind_of(prof, mediakeys::KNOB_PRESS).map_or_else(|| tr(Press::from_id(&prof.knob_press).label()).to_string(), bind_label);
+    let mut rows = vec![(DevHit::Turn, tr("Поворот"), tr(Turn::from_id(&prof.knob_turn).label()))];
+    // Tracks: how many steps make a switch.
+    if Turn::from_id(&prof.knob_turn) == Turn::Tracks {
+        rows.push((DevHit::Ticks, tr("Чувствительность"), ticks_label(prof.knob_ticks.clamp(1, mediakeys::MAX_TICKS))));
+    }
+    rows.push((DevHit::Press, tr("Нажатие"), press.as_str()));
+    let grp = R::new(x, y, w, ROW * rows.len() as f32);
     cv.fill_rrect(grp, 16.0, theme::CELL);
-    let press = bind_of(prof, mediakeys::KNOB_PRESS).map_or_else(|| Press::from_id(&prof.knob_press).label().to_string(), bind_label);
-    let rows = [(DevHit::Turn, "Поворот", Turn::from_id(&prof.knob_turn).label()), (DevHit::Press, "Нажатие", press.as_str())];
     for (i, (h, title, value)) in rows.iter().enumerate() {
         let r = R::new(x, y + ROW * i as f32, w, ROW);
         if i > 0 {
@@ -2423,12 +2809,12 @@ fn knob_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f32
         value_row(cv, ix, grp, r, *h, title, None, value, vp, live);
     }
     y += grp.h + 10.0;
-    y += foot(cv, "Для любой клавиатуры с крутилкой или кнопками громкости.", x, y, w);
+    y += foot(cv, tr("Для любой клавиатуры с крутилкой или кнопками громкости."), x, y, w);
     y
 }
 
 #[allow(clippy::too_many_arguments)]
-fn buttons_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
+fn buttons_tab(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, prof: &Profile, state: &UiState, x: f32, y0: f32, w: f32, vp: R, live: bool) -> f32 {
     let mut y = y0;
     let btns = [0x02u32, 0x04, 0x06, 0x05];
     let grp = R::new(x, y, w, ROW * btns.len() as f32);
@@ -2439,11 +2825,37 @@ fn buttons_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, x: f32, y0: 
             row_sep(cv, r);
         }
         widgets::glyph_mouse(cv, row_well(cv, r, tint::MOUSE));
-        let sub = prof.remaps.iter().find(|q| q.from == *vk).filter(|q| q.act.starts_with("profile:")).map(|_| "Во всех профилях");
-        value_row(cv, ix, grp, r, DevHit::Bind(*vk), &mediakeys::key_name(*vk, 0), sub, &bind_value(prof, *vk), vp, live);
+        let h = Hit::Dev(DevHit::Bind(*vk));
+        hover(cv, ix, grp, r, h);
+        if live {
+            ix.hit(r.intersect(&vp), h);
+        }
+        let rm = bind_of(prof, *vk);
+        // What it does, on the right, with the program's / switch's icon.
+        let vw = rm.map_or_else(|| cv.measure(tr("Как обычно"), 14.0, Weight::Regular), |rm| bind_text_w(cv, "", rm, 14.0)).min(260.0);
+        let vx = r.right() - 36.0 - vw;
+        match rm {
+            Some(rm) => bind_text(cv, "", rm, vx, r.y, r.h, vw, 14.0, theme::TEXT2, state),
+            None => cv.text(tr("Как обычно"), R::new(vx, r.y, vw, r.h), 14.0, Weight::Regular, theme::TEXT2, Align::Right),
+        }
+        draw_chevron(cv, r.right() - 24.0, r.cy(), theme::TEXT3);
+        // Before what it does: copy it into other profiles.
+        let copy = rm.is_some_and(|q| !q.act.starts_with("profile:"));
+        let left = if copy { vx - 40.0 } else { vx };
+        if let Some(q) = rm.filter(|_| copy) {
+            copy_btn(cv, ix, vx - 22.0, r.cy(), q.from, vp, live);
+        }
+        let name = mediakeys::key_name(*vk, 0);
+        let extra = rm.is_some_and(|q| q.act.starts_with("run:") || q.act.starts_with(mediakeys::PIN_PRE));
+        if extra {
+            cv.text(&name, R::new(r.x + TEXT_X, r.y + 10.0, (left - r.x - TEXT_X - 12.0).max(20.0), 22.0), 15.0, Weight::Regular, theme::TEXT, Align::Left);
+            bind_extra(cv, ix, d, rm.unwrap(), r.x + TEXT_X, r.y + 40.0, vp, live);
+        } else {
+            texts(cv, r, &name, None, r.right() - left + 12.0, theme::TEXT3);
+        }
     }
     y += grp.h + 10.0;
-    y += foot(cv, "Левая кнопка всегда щёлкает. Работает с любой мышью.", x, y, w);
+    y += foot(cv, tr("Левая кнопка всегда щёлкает. Работает с любой мышью."), x, y, w);
     y
 }
 
@@ -2454,7 +2866,7 @@ fn sense_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, dev: Option<&D
     if let Some(dpi) = dev.dpi.filter(|_| dev.online) {
         let stages = devs::dpi_stages(prof, dev);
         let now = prof.dpi.get(&dev.id).copied().unwrap_or(dpi.now);
-        section(cv, "УРОВНИ DPI", x, y, w, Some("кнопка «DPI по кругу» идёт по ним"));
+        section(cv, tr("УРОВНИ DPI"), x, y, w, Some(tr("кнопка «DPI по кругу» идёт по ним")));
         y += 26.0;
         // Track: the sensor's range (log scale), a mark per level.
         let panel = R::new(x, y, w, 118.0);
@@ -2510,7 +2922,7 @@ fn sense_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, dev: Option<&D
             let r = R::new(panel.right() - 16.0 - 110.0, cy, 110.0, 32.0);
             let h = Hit::Dev(DevHit::StageDel);
             let hv = ix.hover_v(h);
-            cv.text("Убрать уровень", r, 13.0, Weight::Regular, gfx::mix(gfx::with_a(theme::RED, 0.85), theme::RED, hv), Align::Right);
+            cv.text(crate::i18n::tr("Убрать уровень"), r, 13.0, Weight::Regular, gfx::mix(gfx::with_a(theme::RED, 0.85), theme::RED, hv), Align::Right);
             if live {
                 ix.hit(r.intersect(&vp), h);
             }
@@ -2522,20 +2934,20 @@ fn sense_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, dev: Option<&D
         cv.fill_rrect(grp, 16.0, theme::CELL);
         let r = R::new(x, y, w, ROW);
         widgets::glyph_dpi(cv, row_well(cv, r, tint::DPI));
-        texts(cv, r, "Этот уровень", Some("Стрелками — на ступень"), 190.0, theme::TEXT3);
+        texts(cv, r, crate::i18n::tr("Этот уровень"), Some(crate::i18n::tr("Стрелками — на ступень")), 190.0, theme::TEXT3);
         stepper(cv, ix, r, &now.to_string(), DevHit::StageDown, DevHit::StageUp, vp, live);
         let r = R::new(x, y + ROW, w, ROW);
         if shift_bound {
             row_sep(cv, r);
             widgets::glyph_dpi(cv, row_well(cv, r, gfx::with_a(tint::DPI, 0.75)));
             let shift = prof.dpi_shift.get(&dev.id).copied().unwrap_or(devs::DPI_SHIFT);
-            texts(cv, r, "Сдвиг DPI", Some("Пока держишь кнопку со «Сдвигом DPI»"), 190.0, theme::TEXT3);
+            texts(cv, r, crate::i18n::tr("Сдвиг DPI"), Some(crate::i18n::tr("Пока держишь кнопку со «Сдвигом DPI»")), 190.0, theme::TEXT3);
             stepper(cv, ix, r, &shift.to_string(), DevHit::ShiftDown, DevHit::ShiftUp, vp, live);
         }
         y += grp.h + 22.0;
     }
     if !dev.rates.is_empty() && dev.online {
-        section(cv, "ЧАСТОТА ОПРОСА", x, y, w, None);
+        section(cv, tr("ЧАСТОТА ОПРОСА"), x, y, w, None);
         y += 26.0;
         let cur = prof.rate.get(&dev.id).copied().or(dev.rate);
         let n = dev.rates.len();
@@ -2543,11 +2955,11 @@ fn sense_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, dev: Option<&D
         let cw = ((w - gap * (n - 1) as f32) / n as f32).min(110.0);
         for (i, &hz) in dev.rates.iter().enumerate() {
             let r = R::new(x + (cw + gap) * i as f32, y, cw, 36.0);
-            let label = if hz >= 1000 { format!("{} кГц", hz / 1000) } else { format!("{hz} Гц") };
+            let label = if hz >= 1000 { tf!("{} кГц", hz / 1000) } else { tf!("{} Гц", hz) };
             chip(cv, ix, r, &label, if cur == Some(hz) { 1.0 } else { 0.0 }, DevHit::Rate(hz), vp, live);
         }
         y += 36.0 + 10.0;
-        y += foot(cv, "1 кГц обычно хватает. Выше — плавнее, но батарея садится быстрее.", x, y, w);
+        y += foot(cv, tr("1 кГц обычно хватает. Выше — плавнее, но батарея садится быстрее."), x, y, w);
     }
     if dev.onboard {
         y += 12.0;
@@ -2556,7 +2968,7 @@ fn sense_tab(cv: &Canvas, ix: &mut Interact<Hit>, prof: &Profile, dev: Option<&D
         let h = Hit::Dev(DevHit::Onboard);
         hover(cv, ix, r, r, h);
         widgets::glyph_chip(cv, row_well(cv, r, tint::MEMORY));
-        texts(cv, r, "Сохранять в мышь", Some("DPI и частота работают и без aobs"), SWITCH_W + PIN_ROOM, theme::TEXT3);
+        texts(cv, r, tr("Сохранять в мышь"), Some(tr("DPI и частота работают и без aobs")), SWITCH_W + PIN_ROOM, theme::TEXT3);
         draw_switch(cv, r.right() - SWITCH_W - 16.0, r.cy(), sw, ix.press_v(h).max(0.0), false);
         if live {
             ix.hit(r.intersect(&vp), h);
@@ -2576,14 +2988,14 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
     let default = Profile::default();
     let prof = cfg.profiles.get(pi).unwrap_or(&default);
     let mut y = y0;
-    let intro = "Профиль хранит настройки всех девайсов разом. Правый клик по нему — имя, значок, кнопка.";
+    let intro = tr("Профиль хранит настройки всех девайсов разом. Правый клик по нему — имя, значок, кнопка.");
     let (_, ih) = cv.g.measure(intro, 13.5, Weight::Regular, w);
     cv.para(intro, R::new(x, y + 8.0, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 30.0;
 
     // ---- tiles
     let auto_on = state.profile_now != cfg.active.min(n - 1);
-    section(cv, "ПРОФИЛИ", x, y, w, None);
+    section(cv, tr("ПРОФИЛИ"), x, y, w, None);
     {
         let h = Hit::PinBtn(Pin::Profile);
         let pinned = state.pins.contains(&Pin::Profile);
@@ -2612,7 +3024,7 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
             let (cx, cy) = (well.cx(), well.cy());
             cv.line(cx - 6.0, cy, cx + 6.0, cy, theme::ACCENT, 1.8);
             cv.line(cx, cy - 6.0, cx, cy + 6.0, theme::ACCENT, 1.8);
-            cv.text("Добавить", R::new(tr.x + 4.0, tr.y + 52.0, tr.w - 8.0, 18.0), 12.5, Weight::Regular, theme::TEXT2, Align::Center);
+            cv.text(crate::i18n::tr("Добавить"), R::new(tr.x + 4.0, tr.y + 52.0, tr.w - 8.0, 18.0), 12.5, Weight::Regular, theme::TEXT2, Align::Center);
         } else {
             let p = &cfg.profiles[i];
             cv.fill_rrect(well, 10.0, widgets::profile_tint(&p.icon));
@@ -2624,7 +3036,7 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
             // Its number: how many times the keyboard blinks for it.
             cv.text(&(i + 1).to_string(), R::new(tr.x + 9.0, tr.y + 6.0, 14.0, 14.0), 10.5, Weight::Semibold, theme::TEXT3, Align::Left);
             if on && auto_on {
-                cv.text("авто", R::new(tr.right() - 40.0, tr.y + 6.0, 32.0, 14.0), 10.5, Weight::Semibold, theme::ACCENT, Align::Right);
+                cv.text(crate::i18n::tr("авто"), R::new(tr.right() - 40.0, tr.y + 6.0, 32.0, 14.0), 10.5, Weight::Semibold, theme::ACCENT, Align::Right);
             }
         }
         cv.pop_transform();
@@ -2649,31 +3061,31 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
         let well = row_well(cv, r1, widgets::profile_tint(&prof.icon));
         widgets::glyph_profile(cv, well, &prof.icon);
     }
-    value_row(cv, ix, grp, r1, DevHit::Icon, "Значок и название", None, &prof.name, vp, live);
+    value_row(cv, ix, grp, r1, DevHit::Icon, tr("Значок и название"), None, &prof.name, vp, live);
     let r2 = R::new(x, y + ROW, w, ROW);
     row_sep(cv, r2);
     widgets::glyph_apps(cv, row_well(cv, r2, tint::APPS));
     let apps_sub = if prof.apps.is_empty() {
-        "Профиль включится, когда они впереди".to_string()
+        tr("Профиль включится, когда они впереди").to_string()
     } else {
         prof.apps.iter().map(|a| crate::apps::pretty_exe(a)).collect::<Vec<_>>().join(", ")
     };
-    let apps_val = if prof.apps.is_empty() { "Выбрать".to_string() } else { prof.apps.len().to_string() };
-    value_row(cv, ix, grp, r2, DevHit::Apps, "Приложения", Some(&apps_sub), &apps_val, vp, live);
+    let apps_val = if prof.apps.is_empty() { tr("Выбрать").to_string() } else { prof.apps.len().to_string() };
+    value_row(cv, ix, grp, r2, DevHit::Apps, tr("Приложения"), Some(&apps_sub), &apps_val, vp, live);
     y += grp.h + 8.0;
 
     y += 18.0;
 
     // ---- switching
-    section(cv, "ПЕРЕКЛЮЧЕНИЕ", x, y, w, None);
+    section(cv, tr("ПЕРЕКЛЮЧЕНИЕ"), x, y, w, None);
     y += 26.0;
-    let grp = R::new(x, y, w, ROW * 2.0);
+    let grp = R::new(x, y, w, ROW * 4.0);
     cv.fill_rrect(grp, 16.0, theme::CELL);
     let ar = R::new(x, y, w, ROW);
     let ah = Hit::Dev(DevHit::Auto);
     hover(cv, ix, grp, ar, ah);
     widgets::glyph_apps(cv, row_well(cv, ar, tint::APPS));
-    texts(cv, ar, "Профиль по приложению", Some("Сам включается, пока оно впереди"), SWITCH_W + PIN_ROOM, theme::TEXT3);
+    texts(cv, ar, tr("Профиль по приложению"), Some(tr("Сам включается, пока оно впереди")), SWITCH_W + PIN_ROOM, theme::TEXT3);
     draw_switch(cv, ar.right() - SWITCH_W - 16.0, ar.cy(), d.auto_sw.v, ix.press_v(ah).max(0.0), false);
     if live {
         ix.hit(ar.intersect(&vp), ah);
@@ -2687,11 +3099,35 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
     } else {
         widgets::glyph_blink(cv, row_well(cv, ir, tint::BLINK));
     }
-    value_row(cv, ix, grp, ir, DevHit::Indicate, "Показ", Some(isub), &ival, vp, live);
+    value_row(cv, ix, grp, ir, DevHit::Indicate, tr("Показ"), Some(isub), &ival, vp, live);
+    // A key that flips a switch: the notch shows it.
+    let br = R::new(x, y + ROW * 2.0, w, ROW);
+    let bh = Hit::Dev(DevHit::BindIsland);
+    row_sep(cv, br);
+    hover(cv, ix, grp, br, bh);
+    widgets::glyph_island(cv, row_well(cv, br, tint::ISLAND));
+    texts(cv, br, tr("Переключение в челке"), Some(tr("Когда кнопка что-то включает")), SWITCH_W + PIN_ROOM, theme::TEXT3);
+    draw_switch(cv, br.right() - SWITCH_W - 16.0, br.cy(), d.binds_sw.v, ix.press_v(bh).max(0.0), false);
+    if live {
+        ix.hit(br.intersect(&vp), bh);
+    }
+    pin_btn(cv, ix, br, bh, Pin::BindIsland, state, vp, live);
+    // A key that flips a mic effect: its sound.
+    let sr = R::new(x, y + ROW * 3.0, w, ROW);
+    let sh = Hit::Dev(DevHit::BindSound);
+    row_sep(cv, sr);
+    hover(cv, ix, grp, sr, sh);
+    widgets::glyph_chime(cv, row_well(cv, sr, tint::CHIME));
+    texts(cv, sr, tr("Звук переключения"), Some(tr("Когда кнопка переключает эффект микрофона")), SWITCH_W + PIN_ROOM, theme::TEXT3);
+    draw_switch(cv, sr.right() - SWITCH_W - 16.0, sr.cy(), d.sound_sw.v, ix.press_v(sh).max(0.0), false);
+    if live {
+        ix.hit(sr.intersect(&vp), sh);
+    }
+    pin_btn(cv, ix, sr, sh, Pin::BindSound, state, vp, live);
     y += grp.h + 22.0;
 
     // ---- keys that switch profiles (they link the devices)
-    section(cv, "КНОПКИ ПРОФИЛЕЙ", x, y, w, None);
+    section(cv, tr("КНОПКИ ПРОФИЛЕЙ"), x, y, w, None);
     y += 26.0;
     let switches: Vec<&Remap> = prof.remaps.iter().filter(|r| r.act.starts_with("profile:")).collect();
     let n_rows = switches.len() + 1;
@@ -2732,7 +3168,7 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
     }
     y += grp.h;
     y += 10.0;
-    y += foot(cv, "Кнопка одного профиля — правый клик по нему.", x, y, w);
+    y += foot(cv, tr("Кнопка одного профиля — правый клик по нему."), x, y, w);
 
     // ---- danger zone: always last
     if cfg.profiles.len() > 1 {
@@ -2744,7 +3180,7 @@ fn profiles_page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState
         if hv + pv > 0.001 {
             cv.fill_rrect(rr, 16.0, rgba(1.0, 1.0, 1.0, 0.045 * hv + 0.06 * pv));
         }
-        cv.text(&format!("Удалить «{}»", prof.name), rr, 15.0, Weight::Regular, theme::RED, Align::Center);
+        cv.text(&tf!("Удалить «{}»", prof.name), rr, 15.0, Weight::Regular, theme::RED, Align::Center);
         if live {
             ix.hit(rr.intersect(&vp), h);
         }
@@ -2760,14 +3196,15 @@ fn indicate_words(cfg: &DevicesCfg) -> (String, &'static str) {
         "wave" => Some("волна"),
         _ => None,
     };
+    let kb = kb.map(tr);
     match (cfg.indicate_screen, kb) {
-        (true, Some(k)) => (format!("Челка, {k}"), "Сверху экрана и на клавиатуре"),
-        (true, None) => ("Челка".into(), "Сверху экрана"),
+        (true, Some(k)) => (tf!("Челка, {}", k), tr("Сверху экрана и на клавиатуре")),
+        (true, None) => (tr("Челка").into(), tr("Сверху экрана")),
         (false, Some(k)) => {
             let mut c = k.chars();
-            (c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default(), "На клавиатуре")
+            (c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default(), tr("На клавиатуре"))
         }
-        (false, None) => ("Нет".into(), "Профиль не показывается"),
+        (false, None) => (tr("Нет##none").into(), tr("Профиль не показывается")),
     }
 }
 
@@ -2782,10 +3219,15 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
     y += 46.0;
     let prof = state.dev_cfg.profiles.get(state.profile_now).map(|p| p.name.as_str()).unwrap_or("");
     let intro = match pick {
-        Pick::Apps => format!("Пока одно из них впереди, включён «{prof}»."),
-        Pick::Indicate => "Как видно, что профиль сменился.".to_string(),
-        Pick::Bind(_) => format!("Что делает в профиле «{prof}»."),
-        _ => format!("В профиле «{prof}»."),
+        Pick::Apps => tf!("Пока одно из них впереди, включён «{}».", prof),
+        Pick::Indicate => tr("Как видно, что профиль сменился.").to_string(),
+        Pick::Ticks => tr("Сколько щелчков подряд переключают трек.").to_string(),
+        Pick::Bind(_) => tf!("Что делает в профиле «{}».", prof),
+        Pick::Copy(vk) => {
+            let what = bind_of(&state.dev_cfg.profiles[state.profile_now.min(state.dev_cfg.profiles.len().saturating_sub(1))], vk).map(bind_label).unwrap_or_default();
+            tf!("Где ещё {} делает «{}».", mediakeys::key_name(vk, 0), what)
+        }
+        _ => tf!("В профиле «{}».", prof),
     };
     let (_, ih) = cv.g.measure(&intro, 13.5, Weight::Regular, w);
     cv.para(&intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
@@ -2796,7 +3238,7 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
     if opts.is_empty() {
         let grp = R::new(x, y, w, OROW);
         cv.fill_rrect(grp, 16.0, theme::CELL);
-        cv.text("Ищу приложения…", grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
+        cv.text(tr("Ищу приложения…"), grp, 14.0, Weight::Regular, theme::TEXT2, Align::Center);
         y += OROW + 10.0;
     }
     // Groups: a heading, then its rows in one rounded cell.
@@ -2805,7 +3247,7 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
         let g = opts[i].group;
         let end = (i..opts.len()).find(|&j| opts[j].group != g).unwrap_or(opts.len());
         if !g.is_empty() {
-            section(cv, g, x, y, w, None);
+            section(cv, tr(g), x, y, w, None);
             y += 26.0;
         }
         let grp = R::new(x, y, w, OROW * (end - i) as f32);
@@ -2829,6 +3271,7 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
                     widgets::glyph_profile(cv, well, id);
                 }
                 OptIcon::Glyph(g, c) => g(cv, row_well(cv, r, *c)),
+                OptIcon::Pin(p) => p.draw_icon(cv, R::new(r.x + widgets::ICON_X, r.cy() - 14.0, 28.0, 28.0), state),
                 OptIcon::App(row) => {
                     let ir = R::new(r.x + widgets::ICON_X, r.cy() - 14.0, 28.0, 28.0);
                     match row.and_then(|i| rows.get(i)).and_then(|r| r.icon.as_ref()) {
@@ -2863,12 +3306,12 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
         y += grp.h + 18.0;
         i = end;
     }
-    let note = match pick {
+    let note = tr(match pick {
         Pick::Apps => "Одно приложение — в одном профиле. Уйдёт с экрана — вернётся выбранный вручную.",
-        Pick::Bind(vk) if mediakeys::is_mouse(vk) => "Для любой мыши. Профили переключаются во всех профилях сразу.",
-        Pick::Bind(_) => "Для любой клавиатуры. Профили переключаются во всех профилях сразу.",
+        Pick::Bind(vk) if mediakeys::is_mouse(vk) => "Для любой мыши. Профили и переключатели — во всех профилях сразу.",
+        Pick::Bind(_) => "Для любой клавиатуры. Профили и переключатели — во всех профилях сразу.",
         _ => "",
-    };
+    });
     if !note.is_empty() {
         y += foot(cv, note, x, y - 8.0, w);
     }
@@ -2883,7 +3326,7 @@ fn palette(cv: &Canvas, ix: &mut Interact<Hit>, state: &UiState, from: u32, x: f
     let cur = state.dev_cfg.profiles.get(state.profile_now).and_then(|p| bind_of(p, from));
     let to_key = cur.filter(|r| r.act.is_empty() && r.mods == 0).map(|r| r.to);
     let to_tap = cur.and_then(|r| r.act.strip_prefix("tap:")).and_then(|v| v.parse::<u32>().ok());
-    section(cv, "КЛАВИША", x, y, w, None);
+    section(cv, tr("КЛАВИША"), x, y, w, None);
     y += 26.0;
     let n = devart::MEDIA_KEYS.len() as f32;
     let gap = 4.0;
@@ -2977,14 +3420,14 @@ pub fn alert_card(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiStat
     cv.fill_rrect(well, 11.0, tint::LOW);
     widgets::glyph_bell(cv, well.cx(), well.cy(), 0.95, theme::WHITE);
     let tx = well.right() + 12.0;
-    cv.text("Уведомить о заряде", R::new(tx, cy - 1.0, ix0 + iw - tx, 20.0), 15.0, Weight::Semibold, theme::TEXT, Align::Left);
-    cv.text("Сверху экрана, один раз", R::new(tx, cy + 19.0, ix0 + iw - tx, 16.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+    cv.text(tr("Уведомить о заряде"), R::new(tx, cy - 1.0, ix0 + iw - tx, 20.0), 15.0, Weight::Semibold, theme::TEXT, Align::Left);
+    cv.text(tr("Сверху экрана, один раз"), R::new(tx, cy + 19.0, ix0 + iw - tx, 16.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
     cy += 36.0 + 16.0;
 
     // ---- the level: "при" [−] [ 20 % ] [+]
     let row = R::new(ix0, cy, iw, 48.0);
     cv.fill_rrect(row, 12.0, theme::CELL);
-    cv.text("Когда останется", R::new(row.x + 14.0, row.y, 140.0, row.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
+    cv.text(tr("Когда останется"), R::new(row.x + 14.0, row.y, 140.0, row.h), 14.0, Weight::Regular, theme::TEXT2, Align::Left);
     let step = |cv: &Canvas, ix: &mut Interact<Hit>, cx: f32, h: DevHit, plus: bool| {
         let hh = Hit::Dev(h);
         let (hv, pv) = (ix.hover_v(hh), ix.press_v(hh).max(0.0));
@@ -3041,10 +3484,10 @@ pub fn alert_card(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiStat
     };
     let bw = (iw - 10.0) * 0.5;
     if set.is_some() {
-        btn(cv, ix, R::new(ix0, cy, bw, 40.0), "Выключить", DevHit::AlertStop, false);
-        btn(cv, ix, R::new(ix0 + bw + 10.0, cy, bw, 40.0), "Сохранить", DevHit::AlertSave, true);
+        btn(cv, ix, R::new(ix0, cy, bw, 40.0), tr("Выключить"), DevHit::AlertStop, false);
+        btn(cv, ix, R::new(ix0 + bw + 10.0, cy, bw, 40.0), tr("Сохранить"), DevHit::AlertSave, true);
     } else {
-        btn(cv, ix, R::new(ix0, cy, iw, 40.0), "Сохранить", DevHit::AlertSave, true);
+        btn(cv, ix, R::new(ix0, cy, iw, 40.0), tr("Сохранить"), DevHit::AlertSave, true);
     }
     cv.pop_transform();
     cv.pop_layer();
@@ -3139,7 +3582,7 @@ pub fn profile_menu(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiSt
     cy += 44.0 + 18.0;
 
     // ---- looks
-    section(cv, "ЗНАЧОК", x + 2.0, cy, MW - 4.0, None);
+    section(cv, tr("ЗНАЧОК"), x + 2.0, cy, MW - 4.0, None);
     cy += 22.0;
     let n = PROFILES.len();
     let gap = (iw - LOOK * n as f32) / (n - 1) as f32;
@@ -3164,7 +3607,7 @@ pub fn profile_menu(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiSt
     cy += LOOK + 18.0;
 
     // ---- the keys that switch to it
-    section(cv, "КНОПКА", x + 2.0, cy, MW - 4.0, Some("во всех профилях"));
+    section(cv, tr("КНОПКА"), x + 2.0, cy, MW - 4.0, Some(tr("во всех профилях")));
     cy += 22.0;
     let grp = R::new(x + 8.0, cy, MW - 16.0, MROW * (keys.len() + 1) as f32);
     cv.fill_rrect(grp, 12.0, theme::CELL);
@@ -3239,7 +3682,7 @@ pub fn profile_menu(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiSt
             cv.fill_rect(rr, rgba(1.0, 0.27, 0.23, 0.06 * hv + 0.08 * pv));
             cv.pop_layer();
         }
-        let label = if m.confirm { "Точно удалить?".to_string() } else { format!("Удалить «{}»", p.name) };
+        let label = if m.confirm { tr("Точно удалить?").to_string() } else { tf!("Удалить «{}»", p.name) };
         cv.text(&label, rr, 14.5, if m.confirm { Weight::Semibold } else { Weight::Regular }, theme::RED, Align::Center);
         if live {
             ix.hit(rr, h);
@@ -3255,7 +3698,7 @@ mod tests {
 
     fn cfg3() -> DevicesCfg {
         let mut c = DevicesCfg::default();
-        for n in ["Музыка", "Игры"] {
+        for n in ["Музыка", "Игры"] { // no-i18n
             c.profiles.push(Profile { name: n.into(), ..Default::default() });
         }
         c
@@ -3271,8 +3714,8 @@ mod tests {
         assert_eq!(clash_of(&c, mediakeys::combo_code(0x75, 1), "profile:next"), None);
         assert!(clash_of(&c, mediakeys::combo_code(0x43, 1), "profile:next").is_some());
         // Another bind on it, even in one profile.
-        set_bind(&mut c, 1, 0x05, Some(Remap { from: 0x05, to: 0x43, mods: 1, act: String::new() }));
-        assert!(clash_of(&c, 0x05, "profile:next").unwrap().contains("«Музыка»"));
+        set_bind(&mut c, 1, 0x05, Some(Remap { from: 0x05, to: 0x43, mods: 1, act: String::new(), ..Default::default() }));
+        assert!(clash_of(&c, 0x05, "profile:next").unwrap().contains("«Музыка»")); // no-i18n
         // The same bind again: nothing to warn about.
         set_bind(&mut c, 0, 0x76, Some(Remap { from: 0x76, act: "profile:next".into(), ..Default::default() }));
         assert_eq!(clash_of(&c, 0x76, "profile:next"), None);
@@ -3301,12 +3744,34 @@ mod tests {
     }
 
     #[test]
+    fn switch_bind_goes_to_every_profile_until_taken_off() {
+        let mut c = cfg3();
+        let pin = |id: &str| Some(Remap { from: 0x78, act: format!("pin:{id}"), ..Default::default() });
+        // Profile 2 has F9 for something of its own: that stays.
+        set_bind(&mut c, 2, 0x78, Some(Remap { from: 0x78, to: 0x43, mods: 1, act: String::new(), ..Default::default() }));
+        set_bind(&mut c, 0, 0x78, pin("mic_denoise"));
+        assert_eq!(bind_of(&c.profiles[1], 0x78), pin("mic_denoise").as_ref());
+        assert_eq!(bind_of(&c.profiles[2], 0x78).map(|r| r.to), Some(0x43));
+        // Changed: the copies follow.
+        set_bind(&mut c, 0, 0x78, pin("mic"));
+        assert_eq!(bind_of(&c.profiles[1], 0x78), pin("mic").as_ref());
+        // Taken off in one profile: only there.
+        set_bind(&mut c, 1, 0x78, None);
+        assert!(bind_of(&c.profiles[1], 0x78).is_none());
+        assert_eq!(bind_of(&c.profiles[0], 0x78), pin("mic").as_ref());
+        // From a profile switch (in every profile) to a switch's bind.
+        set_bind(&mut c, 0, 0x79, Some(Remap { from: 0x79, act: "profile:next".into(), ..Default::default() }));
+        set_bind(&mut c, 1, 0x79, Some(Remap { from: 0x79, act: "pin:taskbar".into(), ..Default::default() }));
+        assert!(c.profiles.iter().all(|p| bind_of(p, 0x79).is_some_and(|r| r.act == "pin:taskbar")));
+    }
+
+    #[test]
     fn profile_switch_lives_in_every_profile() {
         let mut c = cfg3();
-        set_bind(&mut c, 1, 0x05, Some(Remap { from: 0x05, act: "profile:Игры".into(), ..Default::default() }));
-        assert!(c.profiles.iter().all(|p| p.remaps.iter().any(|r| r.from == 0x05 && r.act == "profile:Игры")));
+        set_bind(&mut c, 1, 0x05, Some(Remap { from: 0x05, act: "profile:Игры".into(), ..Default::default() })); // no-i18n
+        assert!(c.profiles.iter().all(|p| p.remaps.iter().any(|r| r.from == 0x05 && r.act == "profile:Игры"))); // no-i18n
         // Back to a plain combo in one profile: gone from the others.
-        set_bind(&mut c, 0, 0x05, Some(Remap { from: 0x05, to: 0x43, mods: 1, act: String::new() }));
+        set_bind(&mut c, 0, 0x05, Some(Remap { from: 0x05, to: 0x43, mods: 1, act: String::new(), ..Default::default() }));
         assert_eq!(c.profiles[0].remaps.len(), 1);
         assert!(c.profiles[1].remaps.is_empty() && c.profiles[2].remaps.is_empty());
     }
@@ -3314,7 +3779,7 @@ mod tests {
     #[test]
     fn own_binds_stay_in_their_profile() {
         let mut c = cfg3();
-        set_bind(&mut c, 2, 0x7C, Some(Remap { from: 0x7C, to: 0x4D, mods: 3, act: String::new() }));
+        set_bind(&mut c, 2, 0x7C, Some(Remap { from: 0x7C, to: 0x4D, mods: 3, act: String::new(), ..Default::default() }));
         set_bind(&mut c, 0, 0x7C, Some(Remap { from: 0x7C, act: "tap:179".into(), ..Default::default() }));
         assert_eq!(c.profiles[2].remaps[0].to, 0x4D);
         assert_eq!(c.profiles[0].remaps[0].act, "tap:179");
@@ -3329,9 +3794,9 @@ mod tests {
         let act = format!("profile:{}", c.profiles[1].name);
         set_bind(&mut c, 0, 0x7C, Some(Remap { from: 0x7C, act, ..Default::default() }));
         let other = c.profiles[0].name.clone();
-        rename(&mut c, 1, "  Стримы ");
-        assert_eq!(c.profiles[1].name, "Стримы");
-        assert!(c.profiles.iter().all(|p| p.remaps.iter().any(|r| r.act == "profile:Стримы")));
+        rename(&mut c, 1, "  Стримы "); // no-i18n
+        assert_eq!(c.profiles[1].name, "Стримы"); // no-i18n
+        assert!(c.profiles.iter().all(|p| p.remaps.iter().any(|r| r.act == "profile:Стримы"))); // no-i18n
         assert_eq!(profile_keys(&c, 1), vec![0x7C]);
         // Taken or empty names.
         rename(&mut c, 1, &other);
@@ -3363,8 +3828,8 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(bind_label(&Remap { from: 5, to: 0x43, mods: 1, act: String::new() }), "Копировать");
-        assert_eq!(bind_label(&Remap { from: 5, act: "profile:Игры".into(), ..Default::default() }), "Профиль «Игры»");
-        assert_eq!(bind_label(&Remap { from: 5, act: "dpi:shift".into(), ..Default::default() }), "Сдвиг DPI");
+        assert_eq!(bind_label(&Remap { from: 5, to: 0x43, mods: 1, act: String::new(), ..Default::default() }), "Копировать"); // no-i18n
+        assert_eq!(bind_label(&Remap { from: 5, act: "profile:Игры".into(), ..Default::default() }), "Профиль «Игры»"); // no-i18n
+        assert_eq!(bind_label(&Remap { from: 5, act: "dpi:shift".into(), ..Default::default() }), "Сдвиг DPI"); // no-i18n
     }
 }

@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Shell::SHDefExtractIconW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, EnumWindows, GetIconInfo, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, HICON, ICONINFO, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Debug)]
@@ -49,8 +49,8 @@ pub fn exe_of(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or(path).to_lowercase()
 }
 
-/// Apps with at least one normal, visible top-level window.
-pub fn running() -> Vec<AppInfo> {
+/// Top-level windows, front to back.
+fn top_windows() -> Vec<HWND> {
     unsafe extern "system" fn cb(hwnd: HWND, lp: LPARAM) -> BOOL {
         let v = &mut *(lp.0 as *mut Vec<HWND>);
         v.push(hwnd);
@@ -60,24 +60,57 @@ pub fn running() -> Vec<AppInfo> {
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut wins as *mut _ as isize));
     }
+    wins
+}
+
+/// A normal app window: visible, titled, not owned, not a tool window, not
+/// cloaked (another desktop, a suspended UWP app).
+fn is_app_window(hw: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hw).as_bool() || GetWindowTextLengthW(hw) == 0 {
+            return false;
+        }
+        if GetWindow(hw, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+            return false;
+        }
+        if GetWindowLongPtrW(hw, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        !(DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0)
+    }
+}
+
+/// The front-most app window that isn't minimized and isn't of process
+/// `pid`: the one a minimized window hands the front to.
+pub fn next_in_front(pid: u32) -> Option<isize> {
+    let own = std::process::id();
+    top_windows().into_iter().filter(|&hw| is_app_window(hw) && unsafe { !IsIconic(hw).as_bool() }).find_map(|hw| {
+        let mut p = 0u32;
+        unsafe { GetWindowThreadProcessId(hw, Some(&mut p)) };
+        (p != 0 && p != pid && p != own).then_some(hw.0 as isize)
+    })
+}
+
+/// The front-most window of the program at `exe_path` (full path), if it
+/// has one open.
+pub fn window_of(exe_path: &str) -> Option<isize> {
+    let own = std::process::id();
+    top_windows().into_iter().filter(|&hw| is_app_window(hw)).find_map(|hw| {
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hw, Some(&mut pid)) };
+        (pid != 0 && pid != own && process_path(pid).is_some_and(|p| p.eq_ignore_ascii_case(exe_path))).then_some(hw.0 as isize)
+    })
+}
+
+/// Apps with at least one normal, visible top-level window.
+pub fn running() -> Vec<AppInfo> {
     let own = std::process::id();
     let mut seen: HashMap<u32, ()> = HashMap::new();
     let mut by_exe: HashMap<String, AppInfo> = HashMap::new();
-    for hw in wins {
+    for hw in top_windows() {
         unsafe {
-            if !IsWindowVisible(hw).as_bool() || GetWindowTextLengthW(hw) == 0 {
-                continue;
-            }
-            if GetWindow(hw, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
-                continue;
-            }
-            if GetWindowLongPtrW(hw, GWL_EXSTYLE) & WS_EX_TOOLWINDOW.0 as isize != 0 {
-                continue;
-            }
-            let mut cloaked = 0u32;
-            if DwmGetWindowAttribute(hw, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok()
-                && cloaked != 0
-            {
+            if !is_app_window(hw) {
                 continue;
             }
             let mut pid = 0u32;

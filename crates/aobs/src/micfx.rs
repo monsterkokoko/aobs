@@ -442,9 +442,9 @@ impl Watch {
         let bad = flag::SAFE | flag::FAILED | flag::OVERLOAD;
         if on && (failures > self.failures || (flags & bad & !self.flags) != 0) {
             out = Some(if flags & flag::OVERLOAD != 0 && flags & (flag::SAFE | flag::FAILED) == 0 {
-                "Эффекты упрощены — не успевают"
+                crate::i18n::tr("Эффекты упрощены — не успевают")
             } else {
-                "Без эффектов — голос как обычно"
+                crate::i18n::tr("Без эффектов — голос как обычно")
             });
             log(&format!("fallback: flags {flags:#x}, failures {failures}"));
         }

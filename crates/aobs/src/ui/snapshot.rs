@@ -22,6 +22,31 @@ pub fn headless() -> bool {
     HEADLESS.load(Ordering::Relaxed)
 }
 
+/// Text that didn't fit while drawing (`Canvas::check_fit`); `render`
+/// writes it next to the picture, into `overflow.txt` of its folder.
+pub static OVERFLOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn report_overflow(path: &Path) {
+    let lines: Vec<String> = std::mem::take(&mut *OVERFLOW.lock().unwrap());
+    if lines.is_empty() {
+        return;
+    }
+    let Some(dir) = path.parent() else { return };
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = String::new();
+    for l in lines {
+        if seen.insert(l.clone()) {
+            out.push_str(&format!("{name}: {l}
+"));
+        }
+    }
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("overflow.txt")) {
+        let _ = f.write_all(out.as_bytes());
+    }
+}
+
 /// Draw `f` at `w`×`h` physical px and write a PNG (over a dark desktop-ish
 /// background so the shadow reads like on screen).
 pub fn render(g: &Gfx, w: u32, h: u32, scale: f32, f: impl FnOnce(&Canvas), path: &Path) -> bool {
@@ -47,7 +72,9 @@ pub fn render(g: &Gfx, w: u32, h: u32, scale: f32, f: impl FnOnce(&Canvas), path
         ctx.Clear(Some(&gfx::rgba(0.11, 0.11, 0.12, 1.0)));
         ctx.SetTransform(&gfx::identity());
         let cv = Canvas::new(g, scale);
+        OVERFLOW.lock().unwrap().clear();
         f(&cv);
+        report_overflow(path);
         let ok = ctx.EndDraw(None, None).is_ok();
         ctx.SetTarget(None::<&ID2D1Image>);
         if !ok || read.CopyFromBitmap(None, &target, None).is_err() {

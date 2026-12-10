@@ -24,10 +24,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_ESCAPE, VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_TAB,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowThreadProcessId, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, IsIconic, IsWindow,
-    IsWindowVisible, SetForegroundWindow, ShowWindowAsync, SwitchToThisWindow, GWL_EXSTYLE, GW_OWNER,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, IsIconic, IsWindow,
+    IsWindowVisible, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER,
     KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, SW_RESTORE, SW_SHOWMINNOACTIVE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW,
 };
@@ -198,20 +197,8 @@ impl Session {
                     self.restored.push(h);
                 }
             }
-            // A background thread may not take the foreground on its own;
-            // sharing the current foreground thread's input state lets it.
-            let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-            let me = GetCurrentThreadId();
-            let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
-            let _ = SetForegroundWindow(hw);
-            let _ = BringWindowToTop(hw);
-            if attached {
-                let _ = AttachThreadInput(me, fg_thread, false);
-            }
-            if GetForegroundWindow() != hw {
-                SwitchToThisWindow(hw, true);
-            }
         }
+        win::bring_forward(h);
     }
 
     /// Put windows we only passed over back where they were.

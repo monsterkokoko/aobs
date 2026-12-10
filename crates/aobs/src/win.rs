@@ -435,6 +435,111 @@ pub fn is_iconic(hwnd: Hwnd) -> bool {
     unsafe { IsIconic(h(hwnd)).as_bool() }
 }
 
+/// Make `hwnd` the window in front, even from a background thread: it
+/// shares the current foreground thread's input state for the moment (a
+/// thread that isn't in front may not take the foreground on its own).
+pub fn bring_forward(hwnd: Hwnd) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, SetForegroundWindow, SwitchToThisWindow};
+    let hw = h(hwnd);
+    unsafe {
+        let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
+        let me = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let _ = SetForegroundWindow(hw);
+        let _ = BringWindowToTop(hw);
+        if attached {
+            let _ = AttachThreadInput(me, fg_thread, false);
+        }
+        if GetForegroundWindow() != hw {
+            SwitchToThisWindow(hw, true);
+        }
+    }
+}
+
+/// Switch to `hwnd` the way a taskbar button or Alt+Tab does (restoring it
+/// if minimized), so a full-screen window on another monitor stays full
+/// screen; the forced way only if that didn't take.
+pub fn switch_to(hwnd: Hwnd) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos, ShowWindow, SwitchToThisWindow, SW_RESTORE};
+    // A full-screen window that loses the front with the pointer still on
+    // its monitor gives way to the taskbar there (the system takes it for
+    // the user working on that screen): the pointer goes over to the
+    // window's monitor for the switch, and comes back after.
+    let mut back = None;
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            if let Some(to) = away_from_full_screen(pt, hwnd) {
+                if SetCursorPos(to.x, to.y).is_ok() {
+                    back = Some(pt);
+                }
+            }
+        }
+        SwitchToThisWindow(h(hwnd), true);
+    }
+    let mut done = false;
+    for _ in 0..10 {
+        if foreground() == hwnd && !is_iconic(hwnd) {
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    if !done {
+        if is_iconic(hwnd) {
+            unsafe {
+                let _ = ShowWindow(h(hwnd), SW_RESTORE);
+            }
+        }
+        bring_forward(hwnd);
+    }
+    if let Some(pt) = back {
+        // The full-screen window decides as it loses the front; give it
+        // the moment.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        unsafe {
+            let _ = SetCursorPos(pt.x, pt.y);
+        }
+    }
+}
+
+/// Where to put the pointer for switching to `to`: the middle of `to`'s
+/// monitor, when the pointer is now on another monitor that the window in
+/// front fills whole. None otherwise.
+fn away_from_full_screen(pt: POINT, to: Hwnd) -> Option<POINT> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let fg = foreground();
+    if fg == 0 || fg == to || window_pid(fg) == window_pid(to) {
+        return None;
+    }
+    unsafe {
+        let here = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+        let there = MonitorFromWindow(h(to), MONITOR_DEFAULTTONEAREST);
+        if here.is_invalid() || here == there || MonitorFromWindow(h(fg), MONITOR_DEFAULTTONULL) != here {
+            return None;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut r = RECT::default();
+        if !GetMonitorInfoW(here, &mut mi).as_bool() || GetWindowRect(h(fg), &mut r).is_err() {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
+            return None;
+        }
+        let mut ti = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(there, &mut ti).as_bool() {
+            return None;
+        }
+        let w = ti.rcWork;
+        Some(POINT { x: (w.left + w.right) / 2, y: (w.top + w.bottom) / 2 })
+    }
+}
+
 #[link(name = "winmm")]
 extern "system" {
     fn timeBeginPeriod(ms: u32) -> u32;

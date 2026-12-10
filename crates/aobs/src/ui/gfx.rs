@@ -256,7 +256,7 @@ impl Gfx {
             // Load the font faces now (first DirectWrite use costs tens of ms),
             // not in the middle of an opening animation.
             for w in [Weight::Regular, Weight::Semibold, Weight::Bold] {
-                g.measure("Скрывать на демонстрации aobs 0123", 14.0, w, 0.0);
+                g.measure("Скрывать на демонстрации aobs 0123", 14.0, w, 0.0); // no-i18n: font warm-up
             }
             g.warm_up();
             Some(g)
@@ -295,8 +295,8 @@ impl Gfx {
             cv.pop_layer();
             cv.stroke_rrect(r, 12.0, theme::HAIRLINE, 1.0);
             cv.clip(r);
-            cv.text("Aa Яя", r, 14.0, Weight::Semibold, theme::TEXT, Align::Left);
-            cv.para("Aa Яя", r, 12.0, Weight::Regular, theme::TEXT2, Align::Left);
+            cv.text("Aa Яя", r, 14.0, Weight::Semibold, theme::TEXT, Align::Left); // no-i18n: font warm-up
+            cv.para("Aa Яя", r, 12.0, Weight::Regular, theme::TEXT2, Align::Left); // no-i18n: font warm-up
             cv.unclip();
             cv.line(4.0, 4.0, 40.0, 40.0, theme::WHITE, 2.0);
             cv.arc(40.0, 40.0, 8.0, 0.0, 270.0, theme::WHITE, 1.8);
@@ -307,7 +307,7 @@ impl Gfx {
             cv.pop_layer();
             cv.pop_transform();
             cv.begin_anim(r, 0.97, 40.0, 30.0, 0.0, 2.0, 0.8);
-            cv.text("Aa Яя", r, 14.0, Weight::Semibold, theme::TEXT, Align::Left);
+            cv.text("Aa Яя", r, 14.0, Weight::Semibold, theme::TEXT, Align::Left); // no-i18n: font warm-up
             cv.end_anim();
             let _ = self.ctx.EndDraw(None, None);
             self.ctx.SetTarget(None::<&ID2D1Image>);
@@ -876,6 +876,9 @@ impl<'a> Canvas<'a> {
             return;
         }
         let Some(f) = self.g.format(size, weight, wrap) else { return };
+        if super::snapshot::headless() {
+            self.check_fit(s, r, size, weight, wrap);
+        }
         let w: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             let _ = f.SetTextAlignment(match align {
@@ -963,6 +966,25 @@ impl<'a> Canvas<'a> {
 
     pub fn measure(&self, s: &str, size: f32, weight: Weight) -> f32 {
         self.g.measure(s, size, weight, 0.0).0
+    }
+
+    /// Renders only: note text that doesn't fit its box (a line cut with
+    /// "…", a paragraph running out of the bottom), for `snapshot::render`.
+    fn check_fit(&self, s: &str, r: R, size: f32, weight: Weight, wrap: bool) {
+        if s.trim().is_empty() || r.w <= 0.0 {
+            return;
+        }
+        let (w, h) = self.g.measure(s, size, weight, if wrap { r.w } else { 0.0 });
+        let w_fit = s.trim_end().is_empty() || self.g.measure(s.trim_end(), size, weight, 0.0).0 <= r.w + 0.5;
+        let bad = if wrap { h > r.h + 1.0 } else { !w_fit && w > r.w + 0.5 };
+        if bad {
+            let what = if wrap {
+                format!("para {:.0}x{:.0} needs h {:.0}", r.w, r.h, h)
+            } else {
+                format!("line w {:.0} needs {:.0}", r.w, w)
+            };
+            super::snapshot::OVERFLOW.lock().unwrap().push(format!("{what} ({size}px @ {:.0},{:.0}): {s:?}", r.x, r.y));
+        }
     }
 }
 

@@ -25,9 +25,6 @@ it's running until you need it.
   <i>The tray menu, and what viewers see in place of a hidden app.</i>
 </p>
 
-> [!NOTE]
-> The interface is in Russian for now. English and Ukrainian are coming soon.
-
 ## Highlights
 
 - One app instead of G HUB, keyboard vendor software, Krisp or NVIDIA Broadcast, TranslucentTB and
@@ -47,11 +44,13 @@ Run this in PowerShell:
 irm https://raw.githubusercontent.com/monsterkokoko/aobs/main/install.ps1 | iex
 ```
 
-It puts the latest release in `%LOCALAPPDATA%\Programs\aobs`, adds a Start menu shortcut and starts
-it. Run it again to update.
+It asks for the interface language (English, Ukrainian or Russian), puts the latest release in
+`%LOCALAPPDATA%\Programs\aobs`, adds a Start menu shortcut and starts it. Run it again to update: the
+language you chose stays. To skip the question, set it first: `$env:AOBS_LANG = 'en'` (or `uk`, `ru`).
 
 Or download `aobs.exe` from the [latest release](../../releases/latest) and run it. There is nothing to
-install: look for the eye in the tray.
+install: look for the eye in the tray. It follows Windows' display language; change it under Language in
+the settings.
 
 ## Features
 
@@ -102,8 +101,7 @@ install: look for the eye in the tray.
 
 ### Language
 
-- [ ] English
-- [ ] Ukrainian
+- [x] English, Ukrainian and Russian, switched live in the settings or from the tray menu
 
 ## Gallery
 

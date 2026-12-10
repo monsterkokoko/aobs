@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     /// Master switch (tray left-click).
     pub enabled: bool,
+    /// Interface language: "ru" | "en" | "uk"; "" = Windows' own. A config
+    /// from before the languages has none: it was Russian, it stays so.
+    #[serde(default = "lang_before_languages")]
+    pub lang: String,
     // There is no "mode" any more: aobs always sleeps until a call or stream
     // is detected (nobody watches otherwise). An old "mode" key is ignored.
     /// Executable names to hide, e.g. "telegram.exe".
@@ -48,6 +52,9 @@ pub struct Config {
     /// Monitors (`monitors::Display::id`) where hidden apps' windows are
     /// NOT veiled: a window lying only on these shows on the stream as is.
     pub free_monitors: Vec<String>,
+    /// This PC has had two monitors or more at some point: the "Несколько
+    /// мониторов" page shows from then on (also while one is unplugged).
+    pub monitors_seen: bool,
     /// The cursor crosses monitors at the same real height (`cursor`).
     pub cursor_physical: bool,
     /// The edge between monitors holds the cursor: it crosses only when
@@ -63,6 +70,9 @@ pub struct Config {
     /// Switches pinned to the tray popup, in order (`ui::pins::Pin::id`):
     /// "alttab", "performance", "teams_audio", "cursor", "autostart".
     pub tray_pins: Vec<String>,
+    /// Numbers standing in the tray as icons of their own, in order (pin
+    /// ids: "stat:cpu", "stat:cpu_temp", "battery:<device>").
+    pub tray_icons: Vec<String>,
     /// Old switch: the Mute key (volume-knob press) plays/pauses. Moved into
     /// the first profile's knob press on load (see `migrate`).
     #[serde(skip_serializing)]
@@ -73,6 +83,49 @@ pub struct Config {
     pub mic: MicCfg,
     /// The taskbar's look (see `taskbar`): what TranslucentTB does.
     pub taskbar: TaskbarCfg,
+    /// AI agents in the agent notch (see `agents`).
+    pub agents: AgentsCfg,
+}
+
+/// The agent notch: what it does with the agents' questions.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AgentsCfg {
+    /// Permission requests are answered in the notch (else it only shows
+    /// that the agent waits, and the answer is given in its window).
+    pub answer: bool,
+    /// Seconds a question waits in the notch before the agent asks in its
+    /// own window.
+    pub wait: f32,
+    /// Seconds the notch stays open before folding into the eye.
+    pub hold: f32,
+    /// The agent is listened to. Its hooks stay in place when off (taking
+    /// them out wouldn't reach sessions already running): aobs ignores it.
+    pub claude: bool,
+    pub codex: bool,
+    /// The folded tab is hidden until the cursor comes to the top edge,
+    /// agents at work or not (a new question or a finished turn still
+    /// opens it).
+    pub hover: bool,
+    /// A working agent shows in the tab (its spark moving); off, the notch
+    /// comes out only for questions and results.
+    pub work: bool,
+}
+
+impl Default for AgentsCfg {
+    fn default() -> Self {
+        Self { answer: true, wait: 60.0, hold: 5.0, claude: true, codex: true, hover: false, work: true }
+    }
+}
+
+impl AgentsCfg {
+    pub fn listens(&self, a: crate::agents::Agent) -> bool {
+        match a {
+            crate::agents::Agent::Claude => self.claude,
+            crate::agents::Agent::Codex => self.codex,
+            crate::agents::Agent::Other => true,
+        }
+    }
 }
 
 /// How the taskbar looks in one situation (or for one app's windows).
@@ -256,6 +309,9 @@ pub struct Profile {
     pub knob_turn: String,
     /// Knob press: "mute" | "play" | "next" | "profile" | "none".
     pub knob_press: String,
+    /// Knob turned to "tracks": this many steps in quick succession switch
+    /// one track (1..=5), so a stray step does nothing.
+    pub knob_ticks: u8,
     /// Keys that do something else (any keyboard).
     pub remaps: Vec<Remap>,
     /// Keyboard light: mode (`devices::aula::MODES`), brightness 0..4, speed 0..4.
@@ -275,9 +331,11 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             icon: "main".into(),
-            name: "Основной".into(),
+            // Stored: the name it is first given stays, in any language.
+            name: crate::i18n::tr("Основной").into(),
             knob_turn: "volume".into(),
             knob_press: "mute".into(),
+            knob_ticks: 2,
             remaps: Vec::new(),
             light: [4, 4, 3],
             dpi: Default::default(),
@@ -293,7 +351,8 @@ impl Default for Profile {
 /// 2 right, 4 middle, 5 back, 6 forward) sends `to` with modifiers `mods`
 /// (bit 0 Ctrl, 1 Shift, 2 Alt, 3 Win) — or, if `act` is set, does that
 /// instead: "tap:<vk>" (a media key), "profile:next", "profile:<name>",
-/// "dpi:cycle" | "dpi:up" | "dpi:down" | "dpi:shift", "off",
+/// "dpi:cycle" | "dpi:up" | "dpi:down" | "dpi:shift",
+/// "light:next" | "light:prev" | "light:up" | "light:down", "off",
 /// "run:<path>" (start a program, open a file), "url:<address>",
 /// "text:<text>" (types it), "macro:<name>" (`DevicesCfg::macros`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -304,6 +363,11 @@ pub struct Remap {
     pub mods: u8,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub act: String,
+    /// A "run:" bind pressed while the program's window is already in
+    /// front: "" nothing | "min" minimizes it | "move" moves it to the next
+    /// monitor.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub focused: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -320,6 +384,10 @@ pub struct DevicesCfg {
     pub indicate: String,
     /// An island drops from the top of the screen with the new profile.
     pub indicate_screen: bool,
+    /// …and when a key flips one of the app's switches (`pin:` binds).
+    pub indicate_binds: bool,
+    /// …and a mic effect flipped by a key sounds (`chime`).
+    pub bind_sound: bool,
     /// Recorded macros, shared by every profile (a key runs one by name).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<Macro>,
@@ -420,7 +488,7 @@ impl DevicesCfg {
         }
         let mut p = f.profile;
         drop_profile_keys(&mut p);
-        let base = if p.name.trim().is_empty() { "Профиль".to_string() } else { p.name.trim().to_string() };
+        let base = if p.name.trim().is_empty() { crate::i18n::tr("Профиль").to_string() } else { p.name.trim().to_string() };
         p.name = free_name(&base, |n| self.profiles.iter().any(|q| q.name == n));
         // Its keys follow their macros' new names.
         let runs: Vec<Option<usize>> = p.remaps.iter().map(|r| r.act.strip_prefix("macro:").and_then(|n| f.macros.iter().position(|m| m.name == n))).collect();
@@ -456,7 +524,7 @@ pub struct Macro {
 
 impl Default for DevicesCfg {
     fn default() -> Self {
-        Self { profiles: vec![Profile::default()], active: 0, auto_apps: true, indicate: "blink".into(), indicate_screen: true, macros: Vec::new(), onboard: Vec::new(), battery_alert: Default::default() }
+        Self { profiles: vec![Profile::default()], active: 0, auto_apps: true, indicate: "blink".into(), indicate_screen: true, indicate_binds: true, bind_sound: true, macros: Vec::new(), onboard: Vec::new(), battery_alert: Default::default() }
     }
 }
 
@@ -482,6 +550,7 @@ impl Default for Config {
     fn default() -> Self {
         let v = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
         Self {
+            lang: String::new(),
             enabled: true,
             targets: v(&["telegram.exe"]),
             paths: Default::default(),
@@ -504,16 +573,19 @@ impl Default for Config {
             teams_audio_out_name: String::new(),
             performance: false,
             free_monitors: Vec::new(),
+            monitors_seen: false,
             cursor_physical: false,
             cursor_edge: false,
             cursor_edge_mm: 15.0,
             cursor_edge_fast: 900.0,
             monitor_layout: Default::default(),
             tray_pins: v(&["alttab"]),
+            tray_icons: Vec::new(),
             mute_play_pause: false,
             devices: DevicesCfg::default(),
             mic: MicCfg::default(),
             taskbar: TaskbarCfg::default(),
+            agents: AgentsCfg::default(),
         }
     }
 }
@@ -577,6 +649,10 @@ pub fn perf() -> bool {
 
 pub fn set_perf(on: bool) {
     PERF.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn lang_before_languages() -> String {
+    "ru".into()
 }
 
 pub fn path() -> PathBuf {
@@ -659,11 +735,11 @@ mod profile_file_tests {
     #[test]
     fn export_import_round_trip() {
         let mut a = DevicesCfg::default();
-        a.macros.push(Macro { name: "Макрос 1".into(), steps: vec![(0x41, false, 0), (0x41, true, 80)], repeat: "hold".into() });
-        a.profiles.push(Profile { name: "Игры".into(), ..Default::default() });
+        a.macros.push(Macro { name: "Макрос 1".into(), steps: vec![(0x41, false, 0), (0x41, true, 80)], repeat: "hold".into() }); // no-i18n
+        a.profiles.push(Profile { name: "Игры".into(), ..Default::default() }); // no-i18n
         let p = &mut a.profiles[0];
-        p.remaps.push(Remap { from: 5, act: "macro:Макрос 1".into(), ..Default::default() });
-        p.remaps.push(Remap { from: 6, act: "profile:Игры".into(), ..Default::default() });
+        p.remaps.push(Remap { from: 5, act: "macro:Макрос 1".into(), ..Default::default() }); // no-i18n
+        p.remaps.push(Remap { from: 6, act: "profile:Игры".into(), ..Default::default() }); // no-i18n
         p.remaps.push(Remap { from: 4, act: "url:ya.ru".into(), ..Default::default() });
         p.apps.push("game.exe".into());
         let text = a.export_profile(0).unwrap();
@@ -672,10 +748,10 @@ mod profile_file_tests {
         let mut b = a.clone();
         let i = b.import_profile(&text, MAX_PROFILES).unwrap();
         let q = &b.profiles[i];
-        assert_eq!(q.name, "Основной 2");
+        assert_eq!(q.name, "Основной 2"); // no-i18n
         assert!(q.apps.is_empty(), "the app stays with its profile");
         assert!(!q.remaps.iter().any(|r| r.act.starts_with("profile:")));
-        assert!(q.remaps.iter().any(|r| r.act == "macro:Макрос 1 2"));
+        assert!(q.remaps.iter().any(|r| r.act == "macro:Макрос 1 2")); // no-i18n
         assert!(q.remaps.iter().any(|r| r.act == "url:ya.ru"));
         assert_eq!(b.macros.len(), 2);
         b.fix();
@@ -689,7 +765,7 @@ mod profile_file_tests {
     #[test]
     fn whole_set_round_trip() {
         let mut a = DevicesCfg::default();
-        a.profiles.push(Profile { name: "Игры".into(), apps: vec!["game.exe".into()], ..Default::default() });
+        a.profiles.push(Profile { name: "Игры".into(), apps: vec!["game.exe".into()], ..Default::default() }); // no-i18n
         a.profiles[0].remaps.push(Remap { from: 5, act: "macro:m".into(), ..Default::default() });
         a.profiles[0].dpi.insert("mouse-1".into(), 1600);
         a.macros.push(Macro { name: "m".into(), steps: vec![(0x41, false, 0)], repeat: "once".into() });
@@ -707,7 +783,7 @@ mod profile_file_tests {
         // An older one-profile file is still added as before.
         let one = a.export_profile(1).unwrap();
         assert_eq!(b.import_file(&one, MAX_PROFILES), Some(Imported::Profile(2)));
-        assert_eq!(b.profiles[2].name, "Игры 2");
+        assert_eq!(b.profiles[2].name, "Игры 2"); // no-i18n
 
         assert_eq!(b.import_file("{\"aobs_devices\": 2, \"devices\": {}}", MAX_PROFILES), None);
         assert_eq!(b.import_file("nonsense", MAX_PROFILES), None);
