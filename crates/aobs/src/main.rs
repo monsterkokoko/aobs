@@ -24,6 +24,7 @@
 #[macro_use]
 mod i18n;
 mod actions;
+mod admin;
 mod activity;
 mod align;
 mod alttab;
@@ -93,6 +94,8 @@ pub enum UserEvent {
     Devices,
     /// The volume knob asked for something (see `mediakeys`).
     Key(mediakeys::KeyEvent),
+    /// «Run as admin» was switched: whether the task is there now.
+    Admin(bool),
 }
 
 const FRAME_ANIM: Duration = Duration::from_micros(16_667); // 60 fps while animating
@@ -176,12 +179,18 @@ struct App {
     displays: Vec<monitors::Display>,
     /// Starts with Windows (HKCU Run entry; cached, the registry is the truth).
     autostart: bool,
+    /// Starts as admin (the task is there; see `admin`).
+    run_as_admin: bool,
+    /// Making / dropping that task (UAC may be waiting).
+    admin_busy: bool,
     /// Physical cursor crossing (config `cursor_physical`, 2+ monitors).
     cursor_hook: Option<cursor::CursorHook>,
     /// Knob and remapped keys of the active profile (see `mediakeys`).
     key_hook: Option<mediakeys::KeyHook>,
     /// The hook above also catches mouse buttons.
     key_hook_mouse: bool,
+    /// The hook was last set up with settings reading a combination.
+    key_capture_hook: bool,
     /// When that hook went in: Windows may drop it silently (a slow
     /// answer, sleep), so it's put back every few minutes.
     key_hook_at: Instant,
@@ -289,6 +298,7 @@ impl App {
             cursor_hook: None,
             key_hook: None,
             key_hook_mouse: false,
+            key_capture_hook: false,
             key_hook_at: now,
             last_poll_at: now,
             dpi_shift: false,
@@ -301,6 +311,8 @@ impl App {
             low_told: Default::default(),
             fg_exe: String::new(),
             autostart: autostart::is_on(),
+            run_as_admin: admin::is_on(),
+            admin_busy: false,
             placed: Vec::new(),
             relay: None,
             audio_after_install: false,
@@ -580,13 +592,16 @@ impl App {
         self.auto_profile.filter(|&i| i < n).unwrap_or(self.cfg.devices.active.min(n.saturating_sub(1)))
     }
 
-    /// Bring the hook and the devices to the profile in effect; `indicate`:
-    /// it just changed, show it on the keyboard.
-    fn apply_profile(&mut self, indicate: bool) {
+    /// The key hook and its map for the profile in effect: in while the
+    /// profile changes some key or settings reads a combination. Returns
+    /// whether mouse buttons are bound.
+    fn sync_key_hook(&mut self) -> bool {
         let i = self.profile_now();
-        let Some(p) = self.cfg.devices.profiles.get(i).cloned() else { return };
-        let map = mediakeys::KeyMap::of(&p, &self.cfg.devices);
-        let plain = map.is_plain();
+        let Some(p) = self.cfg.devices.profiles.get(i) else { return false };
+        let map = mediakeys::KeyMap::of(p, &self.cfg.devices);
+        let capture = mediakeys::KEY_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
+        self.key_capture_hook = capture;
+        let plain = map.is_plain() && !capture;
         let mouse = map.needs_mouse();
         mediakeys::set_map(map);
         if plain != self.key_hook.is_none() || (!plain && mouse != self.key_hook_mouse) {
@@ -596,6 +611,15 @@ impl App {
             self.key_hook_at = Instant::now();
             applog::line(&format!("key hook: {}", self.hook_state()));
         }
+        mouse
+    }
+
+    /// Bring the hook and the devices to the profile in effect; `indicate`:
+    /// it just changed, show it on the keyboard.
+    fn apply_profile(&mut self, indicate: bool) {
+        let i = self.profile_now();
+        let Some(p) = self.cfg.devices.profiles.get(i).cloned() else { return };
+        let mouse = self.sync_key_hook();
         if !mouse {
             self.dpi_shift = false;
         }
@@ -912,6 +936,7 @@ impl App {
             monitors_seen: self.cfg.monitors_seen || self.displays.len() >= 2,
             cursor_edge: self.cfg.cursor_edge,
             autostart: self.autostart,
+            run_as_admin: self.run_as_admin,
             pins: ui::pins::parse(&self.cfg.tray_pins),
             tray_icons: ui::pins::parse(&self.cfg.tray_icons),
             stats: sysstats::get(),
@@ -1003,6 +1028,10 @@ impl App {
         }
         let mut actions = self.ui.tick(&state, &infos);
         actions.append(&mut self.key_actions);
+        // Settings started / stopped reading a combination: the hook takes it.
+        if mediakeys::KEY_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) != self.key_capture_hook {
+            self.sync_key_hook();
+        }
         if let Some((p, on, note)) = self.show_pin.take() {
             self.ui.show_pin(p, on, note, &state);
         }
@@ -1138,6 +1167,7 @@ impl App {
                 }
                 ui::UiAction::SetTarget { exe, path, on } => self.set_target(exe, path, on),
                 ui::UiAction::SetAutostart(on) => self.autostart = autostart::set(on),
+                ui::UiAction::SetRunAsAdmin(on) => self.set_run_as_admin(on),
                 ui::UiAction::SetLang(code) => {
                     self.cfg.lang = code;
                     i18n::apply(&self.cfg.lang);
@@ -1320,6 +1350,42 @@ impl App {
                 }
             }
             self.next_tick = Instant::now();
+        }
+    }
+
+    /// Make or drop the admin task (UAC may ask: off the UI thread).
+    fn set_run_as_admin(&mut self, on: bool) {
+        if self.admin_busy || on == self.run_as_admin {
+            return;
+        }
+        self.admin_busy = true;
+        let p = self.proxy.clone();
+        std::thread::spawn(move || {
+            let _ = p.send_event(UserEvent::Admin(admin::set(on)));
+        });
+    }
+
+    /// The task changed: the copy that runs now moves over to match it
+    /// (to admin through the task, back to plain through Explorer's rights).
+    fn on_admin_switched(&mut self, el: &ActiveEventLoop, on: bool) {
+        self.admin_busy = false;
+        let was = self.run_as_admin;
+        self.run_as_admin = on;
+        self.next_tick = Instant::now();
+        if on == was || on == admin::elevated() {
+            return;
+        }
+        release_instance();
+        let started = if on {
+            admin::start_task()
+        } else {
+            std::env::current_exe().is_ok_and(|e| admin::spawn_plain(&admin::command_line(&[e.display().to_string()]), e.parent()))
+        };
+        applog::line(&format!("run as admin {}: {}", if on { "on" } else { "off" }, if started { "restarting" } else { "restart failed, staying" }));
+        if started {
+            self.quit(el);
+        } else {
+            keep_instance();
         }
     }
 
@@ -1826,6 +1892,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, ev: UserEvent) {
         match ev {
+            UserEvent::Admin(on) => self.on_admin_switched(_el, on),
             UserEvent::Win(kind, hwnd, at) => {
                 let had = self.cloaks.contains_key(&hwnd);
                 self.on_win_event(kind, hwnd);
@@ -2538,6 +2605,8 @@ fn render_settings(dir: std::path::PathBuf) {
         let mut music = state.clone();
         music.dev_cfg.active = 1;
         music.profile_now = 1;
+        // Set to start as admin: the corner button shows it.
+        let admin = ui::UiState { run_as_admin: true, ..state.clone() };
         for (name, y, nav, tab, over, s0) in [
             ("d1-kb-light", 0.0, "kb", 0, "", &state),
             ("d1b-kb-light-bottom", 10_000.0, "kb", 0, "", &state),
@@ -2547,6 +2616,8 @@ fn render_settings(dir: std::path::PathBuf) {
             ("d3-kb-knob", 0.0, "kb", 2, "", &state),
             ("d3b-kb-knob-tracks", 0.0, "kb", 2, "", &music),
             ("d3c-pick-ticks", 0.0, "kb", 2, "ticks", &music),
+            ("d3d-pick-press", 0.0, "kb", 2, "bind:3000000", &state),
+            ("d3e-pick-press-end", 0.0, "kb", 2, "bindend:3000000", &state),
             ("d4-mouse-buttons", 0.0, "mouse", 0, "", &state),
             ("d4b-mouse-buttons-bottom", 10_000.0, "mouse", 0, "", &state),
             ("d5-mouse-dpi", 0.0, "mouse", 1, "", &state),
@@ -2572,6 +2643,7 @@ fn render_settings(dir: std::path::PathBuf) {
             ("d12c-menu-typing", 0.0, "#profiles", 0, "menutype:2", &state),
             ("d12d-pick-indicate", 0.0, "#profiles", 0, "indicate", &state),
             ("d13-pick-actions", 0.0, "mouse", 0, "bindend:4", &state),
+            ("d15-admin-on", 0.0, "kb", 0, "", &admin),
             ("d13d-pick-copy", 0.0, "kb", 1, "copy:7a", &state),
             ("d13e-pick-focused", 0.0, "kb", 1, "focused:7a", &state),
             ("d13b-macro-rec", 0.0, "mouse", 0, "macrorec:5", &state),
@@ -3021,18 +3093,45 @@ fn relaunch_outside_package() -> bool {
 /// churns the window manager hard enough to make the covered app stall
 /// ("Not responding") while it's being dragged.
 /// Returns the mutex handle (keep it alive), or None if another copy runs.
-fn single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
+/// False if another copy runs. The mutex stays held in `INSTANCE`.
+fn single_instance() -> bool {
+    if std::env::var_os("AOBS_ALLOW_MULTI").is_some() {
+        return true;
+    }
+    keep_instance()
+}
+
+/// The single-instance mutex while this copy holds it.
+static INSTANCE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Take the single-instance mutex; false if another copy holds it.
+fn keep_instance() -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    if std::env::var_os("AOBS_ALLOW_MULTI").is_some() {
-        return Some(Default::default());
-    }
-    let h = unsafe { CreateMutexW(None, true, w!("Local\\aobs-single-instance")) }.ok()?;
+    // An admin copy's mutex can't be opened by a plain one: that's "taken" too.
+    let Ok(h) = (unsafe { CreateMutexW(None, true, w!("Local\\aobs-single-instance")) }) else { return false };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return None;
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(h);
+        }
+        return false;
     }
-    Some(h)
+    INSTANCE.store(h.0 as isize, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// Let go of the mutex so the copy taking over can start (this one quits).
+fn release_instance() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::ReleaseMutex;
+    let h = INSTANCE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = ReleaseMutex(HANDLE(h as *mut _));
+            let _ = CloseHandle(HANDLE(h as *mut _));
+        }
+    }
 }
 
 /// Files every profile and device setting is saved to.
@@ -3052,6 +3151,10 @@ fn main() {
     }
     // The scheduled task that frees memory (as admin).
     if let Some(code) = memclean::helper_main(&std::env::args().collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
+    // The elevated helper that makes / drops the «run as admin» task.
+    if let Some(code) = admin::helper_main(&std::env::args().collect::<Vec<_>>()) {
         std::process::exit(code);
     }
     i18n::init(&config::load().lang);
@@ -3151,18 +3254,30 @@ fn main() {
     if relaunch_outside_package() {
         return;
     }
-    let Some(_instance) = single_instance() else {
+    // Set to run as admin: a plain start (shortcut, sign-in) hands over.
+    if args.len() == 1 && admin::hand_over() {
+        return;
+    }
+    if !single_instance() {
         // Already running (e.g. the desktop shortcut): bring its window up.
         applog::line(&format!("second launch ({exe} {}): asked the running one to open", args[1..].join(" ")));
         ui::ipc::ask_running_to_open();
         return;
     };
     autostart::repair();
+    // As admin: a second start, Explorer coming back and the tray icon's
+    // clicks (tray-icon's own message) still have to reach us.
+    admin::let_messages_in(&[ui::ipc::MSG_OPEN, ui::ipc::MSG_AGENT, 6002]);
     let (mut cfg, from) = config::load_from();
     if !i18n::forced() {
         i18n::apply(&cfg.lang);
     }
-    applog::line(&format!("start: {exe} {} (pid {}); settings from {from}", args[1..].join(" "), std::process::id()));
+    applog::line(&format!(
+        "start: {exe} {} (pid {}{}); settings from {from}",
+        args[1..].join(" "),
+        std::process::id(),
+        if admin::elevated() { ", admin" } else { "" }
+    ));
     if !config::path().exists() {
         config::save(&cfg);
     }

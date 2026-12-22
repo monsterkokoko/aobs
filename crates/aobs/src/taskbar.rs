@@ -777,8 +777,11 @@ impl Engine {
     /// Which look a taskbar on `mon` gets (situation, app rule), in
     /// TranslucentTB's order.
     fn pick(&mut self, front: Front, fg: Hwnd, fg_mon: isize, mon: isize, m: Option<&Mon>, peek: bool) -> (usize, Option<usize>) {
+        // A switched-off situation is skipped: show what really applies.
         if let Some(p) = self.preview {
-            return p;
+            if p.0 == 0 || p.1.is_some() || self.cfg.look(p.0).on {
+                return p;
+            }
         }
         let c = self.cfg.clone();
         if c.battery.on && self.battery {

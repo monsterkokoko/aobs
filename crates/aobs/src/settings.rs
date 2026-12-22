@@ -1001,7 +1001,7 @@ impl Settings {
                 }
                 // A side / middle mouse button for the profile's key.
                 Ev::MouseKey(vk) if matches!(self.dev.capture, devpage::Capture::ProfileKey(_)) => {
-                    self.dev.on_key(vk, state, &mut r.actions);
+                    self.dev.on_key(vk, None, state, &mut r.actions);
                     self.dirty = true;
                 }
                 Ev::Wheel(d) if self.page.to > 0.5 && self.sub == 4 && self.dev.pick_live() => {
@@ -1045,7 +1045,12 @@ impl Settings {
                 }
                 // A key being read for a remap (Esc cancels it).
                 Ev::Key(vk) if self.dev.capture != devpage::Capture::Off => {
-                    self.dev.on_key(vk, state, &mut r.actions);
+                    self.dev.on_key(vk, None, state, &mut r.actions);
+                    self.dirty = true;
+                }
+                // The same, taken by the hook before Windows could act on it.
+                Ev::HookKey(vk, mods) if self.dev.capture != devpage::Capture::Off => {
+                    self.dev.on_key(vk, Some(mods), state, &mut r.actions);
                     self.dirty = true;
                 }
                 // Typing a site / text for a key; recording a macro.

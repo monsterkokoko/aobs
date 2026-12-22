@@ -50,6 +50,9 @@ pub enum Ev {
     /// Wheel notches (positive = away from the user), can be fractional.
     Wheel(f32),
     Key(u32),
+    /// A key the hook took from Windows while a combination is being read,
+    /// with the modifiers held then (`mediakeys::MSG_KEY`).
+    HookKey(u32, u8),
     /// A key let go (recording a macro).
     KeyUp(u32),
     /// A typed character (text fields).
@@ -161,6 +164,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN => {
             push(hwnd, Ev::Key(wp.0 as u32));
+            LRESULT(0)
+        }
+        m if m == crate::mediakeys::MSG_KEY => {
+            push(hwnd, Ev::HookKey(wp.0 as u32, lp.0 as u8));
             LRESULT(0)
         }
         WM_KEYUP | WM_SYSKEYUP => {

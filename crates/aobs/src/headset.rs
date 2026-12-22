@@ -7,16 +7,18 @@
 //! run of presses ("up, down", "down, down") into a gesture: a remap whose
 //! `from` is `encode(presses)`, so it has an action like any key.
 //!
-//! Windows changes the volume on every press anyway (a low-level hook can't
-//! tell the headset's keys from a keyboard's), so when a gesture fires its
-//! presses are taken back: as many opposite volume steps.
+//! Windows changes the volume on every press anyway, so when a gesture fires
+//! its presses are taken back: as many opposite volume steps. To a low-level
+//! hook the headset's Volume keys look just like a keyboard knob's;
+//! `volume_key` tells the key hook which ones were the headset's, so a knob
+//! set to tracks doesn't take them too.
 //!
 //! Recording (`set_recording`) hands the next gesture to the settings
 //! instead and logs every report the dongle sends to `headset.log`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -98,6 +100,40 @@ static RECORDED: Mutex<Option<u32>> = Mutex::new(None);
 static LIVE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// `--headset-log`: print every report.
 static STDOUT: AtomicBool = AtomicBool::new(false);
+/// The headset's Volume Up / Down: held now, and when last seen held.
+static VOL_HELD: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static VOL_SEEN: Mutex<[Option<Instant>; 2]> = Mutex::new([None, None]);
+/// Consumer-control streams of the dongle being read now.
+static READING: AtomicU32 = AtomicU32::new(0);
+/// A press, then its key reaching the hook, can be this far apart.
+const VOL_WINDOW: Duration = Duration::from_millis(150);
+
+/// The dongle is being read: a Volume key may be the headset's.
+pub fn listening() -> bool {
+    READING.load(Ordering::Relaxed) > 0
+}
+
+/// Is a Volume Up (`up`) / Down key now the headset's own?
+pub fn volume_key(up: bool) -> bool {
+    let i = if up { 0 } else { 1 };
+    VOL_HELD[i].load(Ordering::Relaxed)
+        || VOL_SEEN.lock().ok().and_then(|s| s[i]).is_some_and(|t| t.elapsed() < VOL_WINDOW)
+}
+
+/// Note the volume buttons from a consumer-control report, right as it's read.
+fn note_volume(data: &[u8]) {
+    let body = data.get(1..).unwrap_or(&[]);
+    let now = Instant::now();
+    for (i, usage) in [0xE9u16, 0xEA].into_iter().enumerate() {
+        let on = body.chunks_exact(2).any(|c| u16::from_le_bytes([c[0], c[1]]) == usage);
+        let was = VOL_HELD[i].swap(on, Ordering::Relaxed);
+        if on || was {
+            if let Ok(mut s) = VOL_SEEN.lock() {
+                s[i] = Some(now);
+            }
+        }
+    }
+}
 
 pub fn set_recording(on: bool) {
     RECORDING.store(on, Ordering::Relaxed);
@@ -207,20 +243,33 @@ fn reader(info: hid::Info, tx: Sender<Msg>) {
         let _ = tx.send(Msg::Gone(info.path));
         return;
     };
+    let consumer = info.usage_page == 0x0C;
+    if consumer {
+        READING.fetch_add(1, Ordering::Relaxed);
+    }
     let mut buf = vec![0u8; (info.input_len as usize).max(8)];
-    loop {
+    let gone = loop {
         match s.read_or_gone(&mut buf, 5000) {
             hid::Got::Data(n) => {
+                if consumer {
+                    note_volume(&buf[..n]);
+                }
                 if tx.send(Msg::Report { page: info.usage_page, data: buf[..n].to_vec() }).is_err() {
-                    return;
+                    break false;
                 }
             }
             hid::Got::Quiet => {}
-            hid::Got::Gone => {
-                let _ = tx.send(Msg::Gone(info.path));
-                return;
-            }
+            hid::Got::Gone => break true,
         }
+    };
+    if consumer {
+        READING.fetch_sub(1, Ordering::Relaxed);
+        for h in &VOL_HELD {
+            h.store(false, Ordering::Relaxed);
+        }
+    }
+    if gone {
+        let _ = tx.send(Msg::Gone(info.path));
     }
 }
 
@@ -354,8 +403,8 @@ fn finish(presses: &[u8]) {
     }
 }
 
-/// Take back what the presses did to the sound (only what went through to
-/// Windows untouched: a knob set to scroll already took the volume keys).
+/// Take back what the presses did to the sound. The headset's Volume keys
+/// always reach Windows; Mute only if the knob's press isn't taken.
 fn undo(presses: &[u8], all: bool) {
     use crate::mediakeys::{passes, tap_key};
     const VOL_UP: u16 = 0xAF;
@@ -364,8 +413,8 @@ fn undo(presses: &[u8], all: bool) {
     let ok = |vk: u16| all || passes(vk as u32);
     for b in presses {
         match *b {
-            UP if ok(VOL_UP) => tap_key(VOL_DOWN),
-            DOWN if ok(VOL_DOWN) => tap_key(VOL_UP),
+            UP => tap_key(VOL_DOWN),
+            DOWN => tap_key(VOL_UP),
             MUTE if ok(VOL_MUTE) => tap_key(VOL_MUTE),
             _ => {}
         }

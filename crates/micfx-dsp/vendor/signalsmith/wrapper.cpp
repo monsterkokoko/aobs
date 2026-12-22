@@ -99,7 +99,7 @@ void signalsmith_stretch_set_formant_factor_semitones(signalsmith_stretch_t *han
 }
 
 void signalsmith_stretch_set_formant_base(signalsmith_stretch_t *handle, float frequency) {
-    handle->instance.setFormantSemitones(frequency);
+    handle->instance.setFormantBase(frequency);
 }
 
 void signalsmith_stretch_seek(signalsmith_stretch_t *handle, float *input, size_t input_length, double playback_rate) {

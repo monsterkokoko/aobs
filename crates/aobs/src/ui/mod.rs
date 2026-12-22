@@ -84,6 +84,8 @@ pub struct UiState {
     pub cursor_edge: bool,
     /// Starts with Windows.
     pub autostart: bool,
+    /// Starts as admin (keys reach admin windows: Steam, its games).
+    pub run_as_admin: bool,
     /// Switches pinned to the tray popup, in order (config `tray_pins`).
     pub pins: Vec<pins::Pin>,
     /// Numbers standing in the tray as icons of their own (config
@@ -149,6 +151,8 @@ pub enum UiAction {
     SetCursorEdge(bool),
     /// Start with Windows.
     SetAutostart(bool),
+    /// Start as admin from now on (and restart that way now).
+    SetRunAsAdmin(bool),
     /// Interface language: "ru" | "en" | "uk".
     SetLang(String),
     /// The tray popup's pinned switches, in order (`pins::Pin::id`).

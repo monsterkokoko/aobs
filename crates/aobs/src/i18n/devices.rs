@@ -20,6 +20,9 @@ pub const T: &[[&str; 3]] = &[
     ["Умею AULA F75 и Logitech. Клавиши и кнопки мыши — с любыми.", "Supports AULA F75 and Logitech. Keys and mouse buttons work with any brand.", "Підтримую AULA F75 і Logitech. Клавіші й кнопки миші — з будь-якими."],
     ["Экспорт", "Export", "Експорт"],
     ["Импорт", "Import", "Імпорт"],
+    ["Бинды не работают в играх?", "Binds don't work in games?", "Бінди не працюють в іграх?"],
+    ["Запускать от админа", "Run as admin", "Запускати як адміністратор"],
+    ["Работает от админа", "Running as admin", "Працює як адміністратор"],
     // device header
     ["Не в сети — спит или выключено", "Offline: asleep or turned off", "Не в мережі — спить або вимкнено"],
     ["Подключены · настраивать нечего", "Connected · nothing to set up", "Підключені · нічого налаштовувати"],
@@ -115,6 +118,8 @@ pub const T: &[[&str; 3]] = &[
     ["Одно приложение — в одном профиле. Уйдёт с экрана — вернётся выбранный вручную.", "One app, one profile. When it leaves the screen, the manually selected profile returns.", "Одна програма — в одному профілі. Зникне з екрана — повернеться вибраний вручну."],
     ["Для любой мыши. Профили и переключатели — во всех профилях сразу.", "For any mouse. Profile and switch keys work in every profile.", "Для будь-якої миші. Профілі й перемикачі — в усіх профілях одразу."],
     ["Для любой клавиатуры. Профили и переключатели — во всех профилях сразу.", "For any keyboard. Profile and switch keys work in every profile.", "Для будь-якої клавіатури. Профілі й перемикачі — в усіх профілях одразу."],
+    ["Профили и переключатели — во всех профилях сразу.", "Profile and switch actions work in every profile.", "Профілі й перемикачі — в усіх профілях одразу."],
+    ["В этом профиле", "In this profile", "У цьому профілі"],
     ["КЛАВИША", "KEY", "КЛАВІША"],
     // picker: how a profile change shows
     ["НА ЭКРАНЕ", "ON SCREEN", "НА ЕКРАНІ"],
