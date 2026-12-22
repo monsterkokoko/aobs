@@ -1,0 +1,4 @@
+# The C runtime goes inside the exe: a clean Windows has no VCRUNTIME140.dll,
+# and aobs.exe has to start there without the VC++ redistributable.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
