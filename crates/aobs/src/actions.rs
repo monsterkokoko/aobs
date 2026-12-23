@@ -27,6 +27,8 @@ pub enum Focused {
     #[default]
     Nothing,
     Minimize,
+    /// As its window's cross does.
+    Close,
     /// To the next monitor (left to right, round).
     Move,
 }
@@ -35,6 +37,7 @@ impl Focused {
     pub fn of(id: &str) -> Self {
         match id {
             "min" => Focused::Minimize,
+            "close" => Focused::Close,
             "move" => Focused::Move,
             _ => Focused::Nothing,
         }
@@ -130,6 +133,7 @@ fn worker(rx: mpsc::Receiver<Job>) {
                             Some(fg) => match focused {
                                 Focused::Nothing => {}
                                 Focused::Minimize => minimize(fg),
+                                Focused::Close => close(fg),
                                 Focused::Move => to_next_monitor(fg),
                             },
                             None => show_window(w),
@@ -213,6 +217,10 @@ pub(crate) fn shell_open(target: &str) {
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // As admin, what a bind opens would be admin too: open it as Explorer would.
+    if crate::admin::elevated() && crate::admin::open_plain(target) {
+        return;
+    }
     let t = HSTRING::from(target);
     // The program starts in its own folder (some look for files there).
     let dir = std::path::Path::new(target).parent().filter(|d| d.is_dir()).map(|d| HSTRING::from(d.as_os_str()));
@@ -275,6 +283,16 @@ fn minimize(w: isize) {
         if let Some(next) = crate::apps::next_in_front(pid) {
             crate::win::switch_to(next);
         }
+    }
+}
+
+/// Close `w` the way its cross does (a program may keep running in the
+/// tray then, as it chooses).
+fn close(w: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    unsafe {
+        let _ = PostMessageW(crate::win::h(w), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
     }
 }
 
@@ -466,6 +484,8 @@ mod tests {
         assert_eq!(Extra::of(&r("run:C:\\x.exe"), &[]), Some(Extra::Run("C:\\x.exe".into(), Focused::Nothing)));
         let mv = Remap { focused: "move".into(), ..r("run:C:\\x.exe") };
         assert_eq!(Extra::of(&mv, &[]), Some(Extra::Run("C:\\x.exe".into(), Focused::Move)));
+        let cl = Remap { focused: "close".into(), ..r("run:C:\\x.exe") };
+        assert_eq!(Extra::of(&cl, &[]), Some(Extra::Run("C:\\x.exe".into(), Focused::Close)));
         assert_eq!(Extra::of(&r("text:"), &[]), None);
         assert_eq!(Extra::of(&r("macro:A"), std::slice::from_ref(&m)), Some(Extra::Macro(m.clone())));
         assert_eq!(Extra::of(&r("macro:B"), std::slice::from_ref(&m)), None);

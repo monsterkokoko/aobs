@@ -442,6 +442,7 @@ pub fn bring_forward(hwnd: Hwnd) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{BringWindowToTop, GetForegroundWindow, SetForegroundWindow, SwitchToThisWindow};
     let hw = h(hwnd);
+    may_take_front();
     unsafe {
         let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         let me = GetCurrentThreadId();
@@ -454,6 +455,18 @@ pub fn bring_forward(hwnd: Hwnd) {
         if GetForegroundWindow() != hw {
             SwitchToThisWindow(hw, true);
         }
+    }
+}
+
+/// Let our process hand the front over: Windows allows it to the process
+/// that sent the last input, so an empty mouse event (no move, no button)
+/// goes first. Without it a window in front like Media Player kept it, and
+/// the window we switched to only blinked on the taskbar.
+fn may_take_front() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT};
+    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT::default() } };
+    unsafe {
+        SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
     }
 }
 
@@ -476,6 +489,7 @@ pub fn switch_to(hwnd: Hwnd) {
                 }
             }
         }
+        may_take_front();
         SwitchToThisWindow(h(hwnd), true);
     }
     let mut done = false;

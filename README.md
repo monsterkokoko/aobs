@@ -11,8 +11,9 @@
 </p>
 
 aobs is one small tray app that takes over the jobs of half a dozen others. It hides chosen windows from
-screen sharing, cleans up your microphone, sets up your mouse, keyboard and headset, styles the taskbar
-and fixes the cursor between monitors. It runs fully offline and stays out of the way: you won't notice
+screen sharing, cleans up your microphone, sets up your mouse, keyboard and headset, styles the taskbar,
+fixes the cursor between monitors, shows what your AI agents ask in a notch at the top of the screen and
+puts CPU, GPU and temperature readings in the tray. It runs fully offline and stays out of the way: you won't notice
 it's running until you need it.
 
 <p align="center">
@@ -27,8 +28,8 @@ it's running until you need it.
 
 ## Highlights
 
-- One app instead of G HUB, keyboard vendor software, Krisp or NVIDIA Broadcast, TranslucentTB and
-  LittleBigMouse.
+- One app instead of G HUB, keyboard vendor software, Krisp or NVIDIA Broadcast, TranslucentTB,
+  LittleBigMouse and a tray hardware monitor.
 - Fully offline: no account, no cloud, no telemetry, not a single network request. Even the AI noise
   suppression runs on your own CPU.
 - Light enough to forget about: a single portable `.exe`, no services, no updater. It idles until a call
@@ -73,6 +74,7 @@ the settings.
 - [x] A "bad connection" effect
 - [x] Listen to yourself
 - [x] If the effect fails, the raw microphone keeps working and aobs says so
+- [x] A short sound when a key turns an effect on or off, its own for each effect
 
 ### Devices
 
@@ -83,6 +85,22 @@ the settings.
 - [x] Profiles that switch every device at once, by hotkey or by the app in focus
 - [x] A pop-up island shows the active profile and warns about low battery
 - [ ] More mice, keyboards and headsets
+
+### AI agents
+
+- [x] Claude Code and Codex ask for permission in a notch at the top of the screen: allow or deny right
+  there
+- [x] Finished turns and the agents' own messages wait in the notch until you read them
+- [x] The agent's icon spins while it works
+- [x] Connected with one switch in the settings; with no answer from the notch, the agent asks in its own
+  window as usual
+
+### Sensors
+
+- [x] CPU, memory, GPU, disk, network, CPU and GPU temperature, read without drivers
+- [x] Any of them, or a device's charge, as its own number in the tray
+- [x] Pin any of them to the tray menu
+- [x] Free up memory in one click: unused memory, the file cache and more
 
 ### Taskbar
 
@@ -135,6 +153,16 @@ the settings.
   <img src="docs/mic-voice.png" alt="Voice pitch" width="400">
 </p>
 
+#### AI agents
+
+<p align="center"><img src="docs/agents-notch.png" alt="The agent notch" width="474"></p>
+<p align="center"><img src="docs/agents.png" alt="AI agent settings" width="400"></p>
+
+#### Sensors
+
+<p align="center"><img src="docs/tray-icons.png" alt="Sensor numbers in the tray" width="820"></p>
+<p align="center"><img src="docs/tray-sensors.png" alt="Sensors pinned to the tray menu" width="344"></p>
+
 #### Taskbar
 
 <p align="center">
@@ -174,6 +202,17 @@ Screen capture skips the mirror and finds the veil. The app itself is never touc
 The effect is an audio processing object (APO) that `audiodg.exe` loads into the chosen microphone, the
 way Equalizer APO and Clownfish do. Putting it in asks for admin once. While aobs is closed, the effect
 passes the voice through untouched.
+
+</details>
+
+<details>
+<summary>AI agents</summary>
+
+Turning an agent on adds a hook to its settings (`~/.claude/settings.json` for Claude Code,
+`~/.codex/hooks.json` for Codex) that runs `aobs.exe --agent claude` or `--agent codex`. The hook passes
+the agent's event to the running aobs over a named pipe and, for a permission request, waits for your
+answer in the notch. Turning it off takes the hook out. `aobs --say "text"` puts a message there from a
+script.
 
 </details>
 

@@ -364,7 +364,7 @@ pub struct Remap {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub act: String,
     /// A "run:" bind pressed while the program's window is already in
-    /// front: "" nothing | "min" minimizes it | "move" moves it to the next
+    /// front: "" nothing | "min" minimizes it | "close" closes it | "move" moves it to the next
     /// monitor.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub focused: String,

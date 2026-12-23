@@ -46,6 +46,8 @@ pub enum DevHit {
     /// Save the profile to a file / add one from a file.
     Export,
     Import,
+    /// Start aobs as admin from now on (keys reach Steam and its games).
+    Admin,
     /// "Сохранять в мышь" (the chosen mouse's own memory).
     Onboard,
     /// Sidebar item (index into `nav`).
@@ -137,6 +139,9 @@ pub struct AlertCard {
 /// `Capture::ProfileKey` for the key that steps through the profiles.
 pub const NEXT_KEY: u8 = u8::MAX;
 
+/// Option ids of the knob's own presses in its bind list: "press:<Press id>".
+const PRESS_PRE: &str = "press:";
+
 /// What the picker chooses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pick {
@@ -145,7 +150,6 @@ pub enum Pick {
     Indicate,
     Turn,
     Ticks,
-    Press,
     /// What a key / mouse button does.
     Bind(u32),
     /// Which program it starts: the apps the settings know, or any file.
@@ -549,6 +553,8 @@ impl DevUi {
         self.clash = None;
         use std::sync::atomic::Ordering::Relaxed;
         mediakeys::CAPTURE.store(c != Capture::Off, Relaxed);
+        let combo = matches!(c, Capture::From | Capture::To(_) | Capture::Combo(_) | Capture::ProfileKey(_));
+        mediakeys::KEY_CAPTURE.store(combo, Relaxed);
         mediakeys::KNOB_TAPPED.store(false, Relaxed);
         mediakeys::KNOB_CAPTURE.store(matches!(c, Capture::ProfileKey(_)), Relaxed);
     }
@@ -703,6 +709,7 @@ impl DevUi {
                 self.onboard_sw.set_bool(on);
             }
             DevHit::Import => return Some(UiAction::ImportProfile),
+            DevHit::Admin => return Some(UiAction::SetRunAsAdmin(!state.run_as_admin)),
             DevHit::Nav(i) => {
                 if let Some(n) = list.get(i as usize) {
                     self.nav = n.id.clone();
@@ -835,7 +842,7 @@ impl DevUi {
             DevHit::Indicate => self.open_pick(Pick::Indicate),
             DevHit::Turn => self.open_pick(Pick::Turn),
             DevHit::Ticks => self.open_pick(Pick::Ticks),
-            DevHit::Press => self.open_pick(Pick::Press),
+            DevHit::Press => self.open_pick(Pick::Bind(mediakeys::KNOB_PRESS)),
             DevHit::Bind(vk) => self.open_pick(Pick::Bind(vk)),
             DevHit::RemapAdd => {
                 self.set_capture(if self.capture == Capture::Off { Capture::From } else { Capture::Off });
@@ -999,11 +1006,6 @@ impl DevUi {
                     }
                     Pick::Turn => cfg.profiles[pi].knob_turn = o.id.clone(),
                     Pick::Ticks => cfg.profiles[pi].knob_ticks = o.id.parse().ok()?,
-                    Pick::Press => {
-                        // A key-like bind on the knob gives way to the press chosen.
-                        set_bind(&mut cfg, pi, mediakeys::KNOB_PRESS, None);
-                        cfg.profiles[pi].knob_press = o.id.clone();
-                    }
                     Pick::Run(from) => match o.id.strip_prefix("app:").and_then(|i| i.parse::<usize>().ok()) {
                         Some(i) => {
                             let path = rows.get(i).and_then(|r| r.app.path.clone())?;
@@ -1016,6 +1018,11 @@ impl DevUi {
                     },
                     Pick::Bind(from) => match o.id.as_str() {
                         "default" => set_bind(&mut cfg, pi, from, None),
+                        // The knob's own presses: a bind gives way to the one chosen.
+                        id if from == mediakeys::KNOB_PRESS && id.starts_with(PRESS_PRE) => {
+                            set_bind(&mut cfg, pi, from, None);
+                            cfg.profiles[pi].knob_press = id[PRESS_PRE.len()..].to_string();
+                        }
                         "run" => {
                             self.open_pick(Pick::Run(from));
                             return None;
@@ -1069,8 +1076,10 @@ impl DevUi {
         (cfg != state.dev_cfg).then_some(UiAction::SetDevices(cfg))
     }
 
-    /// A key while reading one. True: the key was taken.
-    pub fn on_key(&mut self, vk: u32, state: &UiState, out: &mut Vec<UiAction>) -> bool {
+    /// A key while reading one; `mods`: held with it, if known (else read
+    /// now). True: the key was taken.
+    pub fn on_key(&mut self, vk: u32, mods: Option<u8>, state: &UiState, out: &mut Vec<UiAction>) -> bool {
+        let held_mods = || mods.unwrap_or_else(held_mods);
         match self.capture {
             Capture::Off => false,
             _ if vk == 0x1B => {
@@ -1100,8 +1109,9 @@ impl DevUi {
                 let hooked = mediakeys::HOOKED.load(std::sync::atomic::Ordering::Relaxed);
                 let code = if vk == 0xAD && !hooked { mediakeys::KNOB_PRESS } else { mediakeys::combo_code(vk, held_mods()) };
                 if self.bind_profile_key(i, code, state, out) {
-                    // Its WM_CHAR follows: not a letter of the name.
-                    self.eat_char = true;
+                    // Its WM_CHAR follows (not if the hook took it): not a
+                    // letter of the name.
+                    self.eat_char = mods.is_none();
                 }
                 true
             }
@@ -1228,7 +1238,7 @@ impl DevUi {
             Some(Pick::Indicate) => tr("Показ").into(),
             Some(Pick::Turn) => tr("Поворот крутилки").into(),
             Some(Pick::Ticks) => tr("Чувствительность").into(),
-            Some(Pick::Press) => tr("Нажатие").into(),
+            Some(Pick::Bind(mediakeys::KNOB_PRESS)) => tr("Нажатие").into(),
             Some(Pick::Bind(vk)) => mediakeys::key_name(vk, 0),
             Some(Pick::Run(_)) => tr("Программа").into(),
             Some(Pick::Copy(_)) => tr("В другие профили").into(),
@@ -1307,7 +1317,7 @@ fn next_repeat(r: &str) -> &'static str {
 }
 
 /// A program's key pressed while its window is in front (`Remap::focused`).
-const FOCUSED: [(&str, &str); 3] = [("", "Ничего не делать"), ("min", "Свернуть"), ("move", "Перенести на другой монитор")];
+const FOCUSED: [(&str, &str); 4] = [("", "Ничего не делать"), ("min", "Свернуть"), ("close", "Закрыть"), ("move", "Перенести на другой монитор")];
 
 
 /// Text on the clipboard, if any.
@@ -1774,21 +1784,6 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                 plain(&n.to_string(), ticks_label(n), sub.map(tr), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), p.knob_ticks.clamp(1, mediakeys::MAX_TICKS) == n)
             })
             .collect(),
-        Pick::Press => {
-            let bound = bind_of(p, mediakeys::KNOB_PRESS).is_some();
-            let cur = Press::from_id(&p.knob_press);
-            Press::ALL
-                .iter()
-                .map(|t| {
-                    let sub = match t.0 {
-                        Press::Mute => Some("Как обычно"),
-                        Press::Profile => Some("Следующий профиль"),
-                        _ => None,
-                    };
-                    plain(t.1, tr(t.2), sub.map(tr), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), cur == t.0 && !bound)
-                })
-                .collect()
-        }
         Pick::Bind(vk) => {
             let cur = bind_of(p, vk);
             let is = |f: &dyn Fn(&Remap) -> bool| cur.is_some_and(f);
@@ -1796,8 +1791,22 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
             let mut push = |group: &'static str, id: String, label: &str, sub: Option<String>, icon: OptIcon, on: bool| {
                 v.push(Opt { id, label: label.into(), sub, icon, on, group });
             };
-            let default = if crate::headset::is_gesture(vk) { "Убрать жест" } else { "Как обычно" };
-            push("", "default".into(), tr(default), None, OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(tint::DEVICES, 0.8)), cur.is_none());
+            let knob = vk == mediakeys::KNOB_PRESS;
+            if knob {
+                // The knob's own presses first, then anything a key can do.
+                let now = Press::from_id(&p.knob_press);
+                for t in Press::ALL {
+                    let sub = match t.0 {
+                        Press::Mute => Some(tr("Как обычно")),
+                        Press::Profile => Some(tr("В этом профиле")),
+                        _ => None,
+                    };
+                    push("", format!("{PRESS_PRE}{}", t.1), tr(t.2), sub.map(String::from), OptIcon::Glyph(widgets::glyph_knob, tint::KNOB), cur.is_none() && now == t.0);
+                }
+            } else {
+                let default = if crate::headset::is_gesture(vk) { "Убрать жест" } else { "Как обычно" };
+                push("", "default".into(), tr(default), None, OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(tint::DEVICES, 0.8)), cur.is_none());
+            }
             let combo_on = is(&|r| r.act.is_empty() && !PRESETS.iter().any(|p| p.1 == r.to && p.2 == r.mods));
             let combo_sub = match (combo, cur) {
                 (true, _) => Some(tr("Нажми сочетание · Esc — отмена").to_string()),
@@ -1828,8 +1837,8 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                 push("ПРОФИЛИ", id, &tf!("Профиль «{}»", q.name), Some(tr("Во всех профилях").into()), OptIcon::Profile(q.icon.clone()), on);
             }
             if state.devices.iter().any(|d| d.dpi.is_some()) {
-                // A gesture is over at once: nothing to hold.
-                for (id, label, sub) in DPI_ACTS.iter().copied().filter(|a| !(crate::headset::is_gesture(vk) && a.0 == "dpi:shift")) {
+                // A gesture or the knob's press is over at once: nothing to hold.
+                for (id, label, sub) in DPI_ACTS.iter().copied().filter(|a| !((knob || crate::headset::is_gesture(vk)) && a.0 == "dpi:shift")) {
                     let on = is(&|r| r.act == id);
                     push("МЫШЬ", id.into(), tr(label), Some(tr(sub).into()), OptIcon::Glyph(widgets::glyph_dpi, tint::DPI), on);
                 }
@@ -1891,12 +1900,15 @@ fn options(pick: Pick, state: &UiState, rows: &[Row], d: Option<&DevUi>) -> Vec<
                 let now = REPEATS.iter().find(|r| r.0 == m.repeat).map_or(REPEATS[0].1, |r| r.1);
                 push("МАКРОСЫ", "repeat".into(), tr("Повтор"), Some(tr(now).into()), OptIcon::Glyph(widgets::glyph_launch, tint::MACRO), false);
             }
-            push("", "off".into(), tr("Отключить"), Some(tr("Нажатие ничего не делает").into()), OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(theme::RED, 0.85)), is(&|r| r.act == "off"));
+            // The knob has «Ничего» at the top.
+            if !knob {
+                push("", "off".into(), tr("Отключить"), Some(tr("Нажатие ничего не делает").into()), OptIcon::Glyph(widgets::glyph_remap, gfx::with_a(theme::RED, 0.85)), is(&|r| r.act == "off"));
+            }
             v
         }
         Pick::Focused(vk) => {
             let now = bind_of(p, vk).map_or("", |r| r.focused.as_str());
-            let glyphs: [fn(&Canvas, R); 3] = [widgets::glyph_ignore, widgets::glyph_window, |cv, r| widgets::glyph_monitor_n(cv, r, 2)];
+            let glyphs: [fn(&Canvas, R); 4] = [widgets::glyph_ignore, widgets::glyph_window, widgets::glyph_window_close, |cv, r| widgets::glyph_monitor_n(cv, r, 2)];
             FOCUSED
                 .iter()
                 .zip(glyphs)
@@ -2292,6 +2304,36 @@ pub fn page(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, car
         cv.fill_rect(R::new(r.x + 12.0, r.y - 12.0, r.w - 24.0, 0.75), theme::SEP);
         let fy = r.bottom() + 14.0;
         foot(cv, tr("Умею AULA F75 и Logitech. Клавиши и кнопки мыши — с любыми."), sx - 12.0 + 12.0, fy, SIDE_W);
+    }
+
+    // Binds dead in admin windows (Steam run as admin, its games): start
+    // aobs as admin too. Above the files, same small size.
+    {
+        let by = vp.bottom() - 40.0 - 38.0;
+        let on = state.run_as_admin;
+        let h = Hit::Dev(DevHit::Admin);
+        let label = if on { tr("Работает от админа") } else { tr("Запускать от админа") };
+        if !on {
+            cv.text(tr("Бинды не работают в играх?"), R::new(sx + 4.0, by - 22.0, SIDE_W, 18.0), 12.0, Weight::Regular, theme::TEXT3, Align::Left);
+        }
+        let (hv, pv) = (ix.hover_v(h), ix.press_v(h).max(0.0));
+        let lw = cv.measure(label, 12.5, Weight::Regular);
+        let r = R::new(sx, by, lw + 40.0, 30.0);
+        cv.push_transform(gfx::scale_around(1.0 - 0.04 * pv, r.cx(), r.cy(), 0.0, 0.0));
+        cv.fill_rrect(r, 15.0, rgba(1.0, 1.0, 1.0, 0.06 + 0.05 * hv));
+        if on {
+            cv.fill_rrect(r, 15.0, gfx::with_a(widgets::tint::ADMIN, 0.22));
+            cv.stroke_rrect(r.inset(0.75, 0.75), 15.0, gfx::with_a(widgets::tint::ADMIN, 0.8), 1.2);
+        }
+        let g = R::new(r.x + 6.0, r.cy() - 12.0, 24.0, 24.0);
+        cv.push_transform(gfx::scale_around(0.72, g.cx(), g.cy(), 0.0, 0.0));
+        widgets::glyph_shield(cv, g);
+        cv.pop_transform();
+        cv.text(label, R::new(r.x + 30.0, r.y, lw + 4.0, r.h), 12.5, Weight::Regular, gfx::mix(theme::TEXT2, theme::TEXT, hv.max(if on { 1.0 } else { 0.0 })), Align::Left);
+        cv.pop_transform();
+        if live {
+            ix.hit(r.intersect(&vp), h);
+        }
     }
 
     // Profile to a file and back: small, in the bottom-left corner.
@@ -3232,8 +3274,12 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
     let (_, ih) = cv.g.measure(&intro, 13.5, Weight::Regular, w);
     cv.para(&intro, R::new(x, y, w, ih + 4.0), 13.5, Weight::Regular, theme::TEXT2, Align::Left);
     y += ih + 18.0;
+    // The knob's own presses come first, the keys after them.
+    let knob = pick == Pick::Bind(mediakeys::KNOB_PRESS);
     if let Pick::Bind(from) = pick {
-        y = palette(cv, ix, state, from, x, y, w, vp, live);
+        if !knob {
+            y = palette(cv, ix, state, from, x, y, w, vp, live);
+        }
     }
     if opts.is_empty() {
         let grp = R::new(x, y, w, OROW);
@@ -3304,10 +3350,14 @@ pub fn picker(cv: &Canvas, ix: &mut Interact<Hit>, d: &DevUi, state: &UiState, r
             }
         }
         y += grp.h + 18.0;
+        if knob && i == 0 {
+            y = palette(cv, ix, state, mediakeys::KNOB_PRESS, x, y, w, vp, live);
+        }
         i = end;
     }
     let note = tr(match pick {
         Pick::Apps => "Одно приложение — в одном профиле. Уйдёт с экрана — вернётся выбранный вручную.",
+        Pick::Bind(mediakeys::KNOB_PRESS) => "Профили и переключатели — во всех профилях сразу.",
         Pick::Bind(vk) if mediakeys::is_mouse(vk) => "Для любой мыши. Профили и переключатели — во всех профилях сразу.",
         Pick::Bind(_) => "Для любой клавиатуры. Профили и переключатели — во всех профилях сразу.",
         _ => "",

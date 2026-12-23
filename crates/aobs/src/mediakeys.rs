@@ -11,7 +11,7 @@
 //! Like the cursor hook it has its own thread (every key press in the
 //! system waits for the callback) and exists only while something needs it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -28,7 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW,
+    PostMessageW, PostThreadMessageW,
     SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
     MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
     WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -271,6 +272,14 @@ type Sink = Box<dyn Fn(KeyEvent) + Send + Sync>;
 static SINK: OnceLock<Sink> = OnceLock::new();
 /// The settings window is reading a key: let every key through as is.
 pub static CAPTURE: AtomicBool = AtomicBool::new(false);
+/// The settings window is reading a key or combination: the hook takes the
+/// key itself (Windows never sees Win+Shift+S, Alt+Tab…) and posts it there
+/// as `MSG_KEY` (wparam: the key, lparam: `key_name`'s mod bits). The hook
+/// runs while this is on, even for a plain profile.
+pub static KEY_CAPTURE: AtomicBool = AtomicBool::new(false);
+pub const MSG_KEY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 0x0A0D;
+/// The key `KEY_CAPTURE` took last: its release is taken too.
+static TAKEN_VK: AtomicU32 = AtomicU32::new(0);
 /// While reading a key, the knob's press counts too: it's caught (not
 /// muting) and left in `KNOB_TAPPED`.
 pub static KNOB_CAPTURE: AtomicBool = AtomicBool::new(false);
@@ -465,6 +474,45 @@ fn turn_action(map: &KeyMap, cw: bool) {
     }
 }
 
+/// How long a knob turn waits for the headset's report that would make it
+/// the G435's Volume key instead.
+const HEADSET_WAIT: Duration = Duration::from_millis(50);
+
+/// Knob turns waiting for `HEADSET_WAIT` (a thread of their own, in order).
+static LATER: Mutex<Option<mpsc::Sender<(Instant, bool)>>> = Mutex::new(None);
+
+/// Volume Up (`up`) / Down came the knob's way with the knob not on volume.
+/// The G435's volume buttons come exactly the same way: those stay volume.
+fn knob_turn(up: bool) {
+    if !crate::headset::listening() {
+        if let Some(map) = MAP.read().ok().and_then(|g| g.clone()) {
+            turn_action(&map, up);
+        }
+        return;
+    }
+    if crate::headset::volume_key(up) {
+        tap(if up { VK_VOLUME_UP.0 } else { VK_VOLUME_DOWN.0 });
+        return;
+    }
+    // The headset's report may come a moment after its key: wait for it.
+    let Ok(mut g) = LATER.lock() else { return };
+    let tx = g.get_or_insert_with(|| {
+        let (tx, rx) = mpsc::channel::<(Instant, bool)>();
+        let _ = std::thread::Builder::new().name("aobs-knob".into()).spawn(move || {
+            for (t, up) in rx {
+                std::thread::sleep((t + HEADSET_WAIT).saturating_duration_since(Instant::now()));
+                let map = MAP.read().ok().and_then(|g| g.clone());
+                match map {
+                    Some(m) if m.turn != Turn::Volume && !crate::headset::volume_key(up) => turn_action(&m, up),
+                    _ => tap(if up { VK_VOLUME_UP.0 } else { VK_VOLUME_DOWN.0 }),
+                }
+            }
+        });
+        tx
+    });
+    let _ = tx.send((Instant::now(), up));
+}
+
 unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && KNOB_CAPTURE.load(Ordering::Relaxed) {
         // A key is being read: the knob's press is taken as itself.
@@ -474,6 +522,14 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 KNOB_TAPPED.store(true, Ordering::Relaxed);
             }
+            return LRESULT(1);
+        }
+    }
+    if code == HC_ACTION as i32 && KEY_CAPTURE.load(Ordering::Relaxed) {
+        let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        let msg = wparam.0 as u32;
+        let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if take_for_capture(k, down) {
             return LRESULT(1);
         }
     }
@@ -498,6 +554,36 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
+/// A key while the settings window reads a combination. True: swallowed
+/// (and posted to that window). Modifiers, media keys (the knob) and our
+/// own keys go on as usual; so does everything while another program is
+/// in front.
+unsafe fn take_for_capture(k: &KBDLLHOOKSTRUCT, down: bool) -> bool {
+    let vk = k.vkCode;
+    if k.dwExtraInfo == INJECT_MARK || is_modifier(vk) || (0xA6..=0xB7).contains(&vk) || vk >= 0xE7 {
+        return false;
+    }
+    if !down {
+        return TAKEN_VK.compare_exchange(vk, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    }
+    let fg = GetForegroundWindow();
+    let mut pid = 0;
+    GetWindowThreadProcessId(fg, Some(&mut pid));
+    if fg.is_invalid() || pid != GetCurrentProcessId() {
+        return false;
+    }
+    let mods = live_mods();
+    if PostMessageW(fg, MSG_KEY, WPARAM(vk as usize), LPARAM(mods as isize)).is_err() {
+        return false;
+    }
+    TAKEN_VK.store(vk, Ordering::Relaxed);
+    // Alt / Win let go alone would open a menu: something in between.
+    if mods & (4 | 8) != 0 {
+        tap(0xE8);
+    }
+    true
+}
+
 /// True: swallowed. `knob`: the key came the way the knob sends it.
 fn handle(vk: u32, down: bool, knob: bool) -> bool {
     // A remapped key that went down keeps its action until it's released.
@@ -511,7 +597,7 @@ fn handle(vk: u32, down: bool, knob: bool) -> bool {
             return false;
         }
         if down {
-            turn_action(&map, vk == VK_VOLUME_UP.0 as u32);
+            knob_turn(vk == VK_VOLUME_UP.0 as u32);
         }
         return true;
     }

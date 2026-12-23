@@ -57,6 +57,8 @@ pub enum Pin {
     AltTab,
     Perf,
     Autostart,
+    /// Start as admin (keys reach admin windows).
+    Admin,
     Audio,
     Cursor,
     /// Hold the cursor at the edge between monitors.
@@ -127,7 +129,7 @@ fn tb_index(key: &str) -> Option<u8> {
 
 impl Pin {
     /// The switches that always exist.
-    pub const STATIC: [Pin; 26] = [
+    pub const STATIC: [Pin; 27] = [
         Pin::AltTab,
         Pin::Perf,
         Pin::Audio,
@@ -153,6 +155,7 @@ impl Pin {
         Pin::AgentWork,
         Pin::PurgeRam,
         Pin::Autostart,
+        Pin::Admin,
         Pin::Lang,
     ];
 
@@ -206,6 +209,7 @@ impl Pin {
             Pin::AltTab => "alttab".into(),
             Pin::Perf => "performance".into(),
             Pin::Autostart => "autostart".into(),
+            Pin::Admin => "run_as_admin".into(),
             Pin::Lang => "lang".into(),
             Pin::PurgeRam => "purge_ram".into(),
             Pin::Audio => "teams_audio".into(),
@@ -275,6 +279,7 @@ impl Pin {
             Pin::AltTab => tr("Alt+Tab без превью").into(),
             Pin::Perf => tr("Режим производительности").into(),
             Pin::Autostart => tr("Запуск с Windows").into(),
+            Pin::Admin => tr("Запускать от админа").into(),
             Pin::Lang => tf!("Язык · {}", crate::i18n::get().name()),
             Pin::PurgeRam => tr("Очистить память").into(),
             Pin::Audio => tr("Звук из всех источников").into(),
@@ -387,6 +392,10 @@ impl Pin {
             Pin::Lang => {
                 widgets::icon_well(cv, r.x, r.cy(), tint::LANG);
                 widgets::glyph_globe(cv, r);
+            }
+            Pin::Admin => {
+                widgets::icon_well(cv, r.x, r.cy(), tint::ADMIN);
+                widgets::glyph_shield(cv, r);
             }
             Pin::PurgeRam => {
                 widgets::icon_well(cv, r.x, r.cy(), tint::RAM);
@@ -529,6 +538,7 @@ impl Pin {
             Pin::AltTab => state.alttab_no_grid,
             Pin::Perf => state.performance,
             Pin::Autostart => state.autostart,
+            Pin::Admin => state.run_as_admin,
             Pin::Audio => state.teams_audio,
             Pin::Cursor => state.cursor_physical,
             Pin::Edge => state.cursor_edge,
@@ -608,6 +618,7 @@ impl Pin {
             Pin::AltTab => UiAction::SetAltTabNoGrid(on),
             Pin::Perf => UiAction::SetPerformance(on),
             Pin::Autostart => UiAction::SetAutostart(on),
+            Pin::Admin => UiAction::SetRunAsAdmin(on),
             Pin::Audio => UiAction::SetTeamsAudio(on),
             Pin::Cursor => UiAction::SetCursorPhysical(on),
             Pin::Edge => UiAction::SetCursorEdge(on),
@@ -721,6 +732,7 @@ impl Pin {
             Pin::App(_) => tint::APPS,
             Pin::Profile => tint::BLINK,
             Pin::Lang => tint::LANG,
+            Pin::Admin => tint::ADMIN,
             Pin::PurgeRam => tint::RAM,
         }
     }
@@ -729,7 +741,7 @@ impl Pin {
 /// The switches a key can flip (a bind's "ПЕРЕКЛЮЧАТЕЛИ"): the usual
 /// ones, each monitor's veil and whatever else is pinned to the tray.
 pub fn bindable(state: &UiState) -> Vec<Pin> {
-    const SKIP: [Pin; 5] = [Pin::Profile, Pin::ExportProfile, Pin::ImportProfile, Pin::Autostart, Pin::Lang];
+    const SKIP: [Pin; 6] = [Pin::Profile, Pin::ExportProfile, Pin::ImportProfile, Pin::Autostart, Pin::Admin, Pin::Lang];
     let first = [Pin::Denoise, Pin::MicFx, Pin::Pitch, Pin::Glitch, Pin::Listen];
     let mut v: Vec<Pin> = first.to_vec();
     v.extend(Pin::STATIC.into_iter().filter(|p| !SKIP.contains(p) && p.shown(state)));

@@ -14,9 +14,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS: PCWSTR = w!("aobs.ipc");
-const MSG_OPEN: u32 = WM_APP + 0x0A0B;
+pub const MSG_OPEN: u32 = WM_APP + 0x0A0B;
 /// Something came from an agent (see `agents`): only wakes the loop.
-const MSG_AGENT: u32 = WM_APP + 0x0A0C;
+pub const MSG_AGENT: u32 = WM_APP + 0x0A0C;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 

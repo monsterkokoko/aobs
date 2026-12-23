@@ -72,6 +72,8 @@ pub mod tint {
     pub const MEMORY: Color = rgba(0.20, 0.66, 0.50, 0.92);
     pub const AGENTS: Color = rgba(0.62, 0.40, 0.95, 0.92);
     pub const LANG: Color = rgba(0.12, 0.62, 0.72, 0.92);
+    /// Run as admin.
+    pub const ADMIN: Color = rgba(0.95, 0.62, 0.10, 0.92);
     /// Low battery notice.
     pub const LOW: Color = rgba(0.92, 0.26, 0.22, 0.94);
     pub const MIC: Color = rgba(0.86, 0.30, 0.52, 0.92);
@@ -443,6 +445,13 @@ pub fn glyph_export(cv: &Canvas, r: R) {
     poly(cv, &[(x, y - 8.5), (x - 4.2, y - 3.8), (x + 4.2, y - 3.8)]);
 }
 
+/// Run as admin: a shield with a tick.
+pub fn glyph_shield(cv: &Canvas, r: R) {
+    let (x, y) = (r.cx(), r.cy());
+    cv.polyline(&[(x, y - 8.5), (x + 7.0, y - 5.8), (x + 6.4, y + 1.5), (x, y + 8.5), (x - 6.4, y + 1.5), (x - 7.0, y - 5.8), (x, y - 8.5)], theme::WHITE, 1.6);
+    cv.polyline(&[(x - 3.2, y - 0.2), (x - 0.8, y + 2.4), (x + 3.4, y - 2.8)], theme::WHITE, 1.6);
+}
+
 /// Load from a file: a tray with an arrow down into it.
 pub fn glyph_import(cv: &Canvas, r: R) {
     let (x, y) = (r.cx(), r.cy());
@@ -805,6 +814,14 @@ pub fn glyph_window(cv: &Canvas, r: R) {
     let (x, y) = (r.cx(), r.cy());
     cv.stroke_rrect(R::new(x - 8.0, y - 6.5, 16.0, 13.0), 2.2, theme::WHITE, 1.5);
     cv.line(x - 8.0, y - 2.6, x + 8.0, y - 2.6, theme::WHITE, 1.5);
+}
+
+/// A window with a cross in it (close it).
+pub fn glyph_window_close(cv: &Canvas, r: R) {
+    glyph_window(cv, r);
+    let (x, y) = (r.cx(), r.cy() + 2.0);
+    cv.line(x - 2.4, y - 2.4, x + 2.4, y + 2.4, theme::WHITE, 1.5);
+    cv.line(x - 2.4, y + 2.4, x + 2.4, y - 2.4, theme::WHITE, 1.5);
 }
 
 /// A window stretched to the corners.
